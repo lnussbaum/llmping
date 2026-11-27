@@ -59,6 +59,13 @@ def _parse_usage(raw: dict | None) -> Usage | None:
 class ChatResult:
     content: str = ""
     reasoning_content: str = ""
+    # The server exposed a reasoning channel in THIS reply — the
+    # `reasoning_content`/`reasoning` delta key, even when EMPTY (a
+    # thinking-mode server streams it on tool turns that didn't think,
+    # e.g. deepseek-v4.1-flash-1017 with reasoning_tokens: 0). Presence
+    # is the thinking-mode marker: such servers require the field passed
+    # back on continuations even when the turn produced no reasoning.
+    reasoning_channel: bool = False
     tool_calls: list[ToolCall] = field(default_factory=list)
     finish_reason: str | None = None
     usage: Usage | None = None
@@ -292,6 +299,8 @@ class LLMClient:
         msg = choice.get("message") or {}
         result.content = msg.get("content") or ""
         result.reasoning_content = msg.get("reasoning_content") or msg.get("reasoning") or ""
+        if "reasoning_content" in msg or "reasoning" in msg:
+            result.reasoning_channel = True
         result.finish_reason = choice.get("finish_reason")
         for tc in msg.get("tool_calls") or []:
             fn = tc.get("function") or {}
@@ -359,6 +368,9 @@ class LLMClient:
                             if first_token_t is None:
                                 first_token_t = now
                         rc = delta.get("reasoning_content") or delta.get("reasoning")
+                        if "reasoning_content" in delta or "reasoning" in delta:
+                            # channel presence — even empty — marks thinking mode
+                            result.reasoning_channel = True
                         if rc:
                             result.reasoning_content += rc
                             if first_token_t is None:

@@ -193,10 +193,11 @@ async def test_reasoning_passthrough_required_on_thinking_mode_server(
     mock_server_reasoning_passthrough,
 ):
     # Mock fidelity for the second deepseek-v4.1-flash-1017 validation: an
-    # assistant message that carries tool_calls must carry its
-    # reasoning_content back — dropping it is a 400 naming reasoning_content.
-    # The tool-call turn itself streams reasoning first, exactly like the
-    # real server, so ping has something to pass through.
+    # assistant message that carries tool_calls must carry the
+    # reasoning_content FIELD back — dropping it is a 400 naming
+    # reasoning_content. The tool-call turn streams the channel EMPTY
+    # (the model didn't think — the observed flash signature), exactly like
+    # the real server: presence, not content, is the contract.
     async with LLMClient(mock_server_reasoning_passthrough.base_url) as c:
         res = await c.chat(
             "deepseek-v4.1-flash-1017",
@@ -205,7 +206,8 @@ async def test_reasoning_passthrough_required_on_thinking_mode_server(
             tools=[READ_FILE_TOOL.schema()],
             tool_choice="auto",
         )
-        assert res.reasoning_content  # reasoning precedes the tool calls
+        assert res.reasoning_channel is True  # the channel streamed (empty)
+        assert res.reasoning_content == ""
         assert res.tool_calls
         with pytest.raises(RequestError) as exc_info:
             await c.chat(

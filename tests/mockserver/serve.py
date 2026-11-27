@@ -13,8 +13,8 @@ a plausible-sounding reply that fails the scenario's fuzzy fact checks;
 `LLMPING_MOCK_NO_NAMED_TOOL_CHOICE` — thinking-mode validation (the
 deepseek-v4.1-flash-1017 behaviour): a named `tool_choice` is a 400;
 `LLMPING_MOCK_REASONING_PASSTHROUGH` — the other half of that server's
-thinking-mode contract: the assistant tool_calls message must carry its
-`reasoning_content` back (the mock streams reasoning before tool calls).
+thinking-mode contract: the reasoning channel streams EMPTY on tool turns
+(the model didn't think), and a continuation that drops the field is a 400.
 """
 
 from __future__ import annotations

@@ -46,10 +46,12 @@ def _reasoning_for(prompt: str) -> str:
     return ""
 
 
-# Deterministic reasoning a thinking-mode model streams BEFORE its tool call
-# (reasoning_passthrough_models): the ping side must hand it back on the
-# assistant tool_calls message, or the server rejects the continuation.
-_PLAN_REASONING = "Planning the tool call before answering."
+# Thinking-mode signature on a tool turn (reasoning_passthrough_models),
+# exactly as observed on the real deepseek-v4.1-flash-1017: the server
+# streams the reasoning CHANNEL even when the model doesn't think before
+# calling (empty reasoning_content delta, reasoning_tokens: 0) and still
+# requires the field on passback — presence is the contract.
+_TOOL_TURN_REASONING = ""
 
 
 def _reply_for(prompt: str, model: str, srv: MockOpenAIServer) -> tuple[str, str]:
@@ -275,12 +277,13 @@ def make_app(server: MockOpenAIServer | None = None) -> Any:
             if model in srv.reasoning_passthrough_models:
                 # Thinking-mode round-trip, mirroring the real
                 # deepseek-v4.1-flash-1017 server: an assistant message that
-                # carries tool_calls must carry its reasoning_content back —
-                # dropping it is rejected outright. llmping passes the turn's
-                # reasoning through, so sessions run clean here.
+                # carries tool_calls must carry the reasoning_content FIELD —
+                # its presence is the contract, not its content (the turn
+                # may have produced no thinking; the field may be empty).
+                # llmping passes the channel through, so sessions run clean.
                 for m in messages:
                     if m.get("role") == "assistant" and m.get("tool_calls"):
-                        if not m.get("reasoning_content"):
+                        if "reasoning_content" not in m:
                             await _send_error(
                                 scope,
                                 send,
@@ -344,7 +347,9 @@ def make_app(server: MockOpenAIServer | None = None) -> Any:
                 if calls:
                     message["content"] = None
                     if model in srv.reasoning_passthrough_models:
-                        message["reasoning_content"] = _PLAN_REASONING
+                        # present-but-empty channel on tool turns (see
+                        # _TOOL_TURN_REASONING): passback is still required
+                        message["reasoning_content"] = _TOOL_TURN_REASONING
                     message["tool_calls"] = [
                         {
                             "id": cid,
@@ -415,8 +420,8 @@ async def _stream_chat(
         # named tools stay single-call.
         calls = _tool_calls_spec(call_tool, paths, tool_args)
         if model in srv.reasoning_passthrough_models:
-            # a thinking model reasons BEFORE calling: stream it so the
-            # ping side has something to pass back (and is validated on it)
+            # the reasoning channel streams on tool turns even when the model
+            # didn't think (empty delta — the deepseek flash signature)
             await emit(
                 {
                     "id": "chatcmpl-mock",
@@ -425,7 +430,10 @@ async def _stream_chat(
                     "choices": [
                         {
                             "index": 0,
-                            "delta": {"role": "assistant", "reasoning_content": _PLAN_REASONING},
+                            "delta": {
+                                "role": "assistant",
+                                "reasoning_content": _TOOL_TURN_REASONING,
+                            },
                             "finish_reason": None,
                         }
                     ],

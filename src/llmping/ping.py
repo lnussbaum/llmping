@@ -136,6 +136,7 @@ def _tool_continuation(
     calls: list[ToolCall],
     history: History | None = None,
     reasoning_content: str = "",
+    reasoning_required: bool = False,
 ) -> list[dict[str, Any]]:
     """assistant tool_calls message + one mocked `tool` result per call.
 
@@ -145,11 +146,16 @@ def _tool_continuation(
     Executors may inspect `history` (the conversation so far) to reason about
     earlier steps — e.g. compile validates what a prior write_source reported.
 
-    The assistant message carries the turn's `reasoning_content` when the
-    model streamed any: thinking-mode servers (deepseek-v4.1-flash-1017)
-    reject the continuation without it ("The `reasoning_content` in the
-    thinking mode must be passed back to the API"). Classic models stream
-    none, so the field is simply absent.
+    The assistant message carries `reasoning_content` when the turn produced
+    any, or once any reply in the session exposed a reasoning channel
+    (`reasoning_required`, sticky): thinking-mode servers
+    (deepseek-v4.1-flash-1017) stream the channel even on tool turns that
+    didn't think (an empty `reasoning_content` delta, reasoning_tokens: 0)
+    and still reject the continuation if the field is dropped ("The
+    `reasoning_content` in the thinking mode must be passed back to the
+    API") — the field's PRESENCE is the contract, not its content. Classic
+    servers never expose the channel, so the field stays absent and their
+    wire shape is unchanged.
     """
     assistant: dict[str, Any] = {
         "role": "assistant",
@@ -163,7 +169,7 @@ def _tool_continuation(
             for c in calls
         ],
     }
-    if reasoning_content:
+    if reasoning_content or reasoning_required:
         assistant["reasoning_content"] = reasoning_content
     msgs: list[dict[str, Any]] = [assistant]
     for c in calls:
@@ -197,7 +203,12 @@ async def _run_scenario(client: LLMClient, entry: Target, scenario: Scenario) ->
       the round.
     - While the model emits tool calls, every call — parallel or spread over
       turns — is executed by the scenario's mock and handed back (thinking
-      models like qwen-3.8-27b read one file per turn).
+      models like qwen-3.8-27b read one file per turn). The assistant
+      tool_calls message handed back carries `reasoning_content` when the
+      turn produced any — or, sticky per session, once any reply exposed a
+      reasoning channel even empty (the thinking-mode marker:
+      deepseek-v4.1-flash-1017 requires the field's PRESENCE whether or
+      not the turn thought).
     - The session ends on a non-empty visible `content` answer; `reasoning_
       content` alone doesn't count. `max_turns` caps the loop (else loss).
 
@@ -224,6 +235,10 @@ async def _run_scenario(client: LLMClient, entry: Target, scenario: Scenario) ->
     cached_tokens = 0
     chars = 0
     required_called = not required_tool  # nothing to gate for the plain probe
+    # Sticky per session: once any reply exposed a reasoning channel (even
+    # empty — the thinking-mode marker), continuations must carry the
+    # reasoning_content field from then on, whether or not the turn thought.
+    reasoning_required = False
     used: set[str] = set()
     turns = 0
 
@@ -271,6 +286,8 @@ async def _run_scenario(client: LLMClient, entry: Target, scenario: Scenario) ->
             cached_tokens += r.usage.cached_tokens
         output_tokens += r.output_tokens or 0
         chars += _len_chars(r.content, r.reasoning_content)
+        if r.reasoning_channel or r.reasoning_content:
+            reasoning_required = True
 
         if r.tool_calls:
             if not required_called:
@@ -289,6 +306,7 @@ async def _run_scenario(client: LLMClient, entry: Target, scenario: Scenario) ->
                     r.tool_calls,
                     history=messages,
                     reasoning_content=r.reasoning_content,
+                    reasoning_required=reasoning_required,
                 )
             )
             continue

@@ -119,10 +119,11 @@ def mock_server_no_named_tool_choice(mock_server_factory: ServerFactory) -> _Ser
 
 @pytest.fixture
 def mock_server_reasoning_passthrough(mock_server_factory: ServerFactory) -> _ServerController:
-    # The other half of the same thinking-mode server: an assistant message
-    # with tool_calls must carry its reasoning_content back — dropping it
-    # is an HTTP 400. The mock streams reasoning before tool calls, so the
-    # ping side has something to pass through.
+    # The other half of the same thinking-mode server: the reasoning channel
+    # streams EMPTY on tool turns (the model didn't think — the observed
+    # deepseek-v4.1-flash-1017 signature), and the assistant tool_calls
+    # message must still carry the reasoning_content FIELD back — dropping
+    # it is an HTTP 400. Presence, not content, is the contract.
     return mock_server_factory(reasoning_passthrough_models={"deepseek-v4.1-flash-1017"})
 
 

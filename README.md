@@ -187,8 +187,8 @@ comma-separated model-name presets `LLMPING_MOCK_FAIL` (503),
 `LLMPING_MOCK_WRONG_ANSWER` (plausible text that fails the scenario's
 checks), `LLMPING_MOCK_NO_NAMED_TOOL_CHOICE` (thinking-mode validation:
 a named `tool_choice` is a 400) and `LLMPING_MOCK_REASONING_PASSTHROUGH`
-(the deepseek thinking-mode round-trip: reasoning streams before tool
-calls, and a continuation that drops it is a 400).
+(the deepseek thinking-mode round-trip: the reasoning channel streams
+empty on tool turns, and a continuation that drops the field is a 400).
 
 ## License
 

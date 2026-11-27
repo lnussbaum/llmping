@@ -263,9 +263,10 @@ async def test_ping_agentic_ok_against_thinking_mode_server(mock_server_no_named
 async def test_ping_agentic_ok_against_full_thinking_mode_server(mock_server_factory):
     # The real deepseek-v4.1-flash-1017 thinking mode chains BOTH validations:
     # a named tool_choice → 400 (fixed by sending auto), and a continuation
-    # that drops the turn's reasoning_content → 400 (fixed by passing it
-    # back). Both presets on one model = the actual server; the session
-    # must run clean end to end, streaming reasoning on every tool turn.
+    # that drops the reasoning_content field → 400 (fixed by passing the
+    # channel back — the mock streams it EMPTY on tool turns, since the
+    # model narrates and calls without thinking). Both presets on one model
+    # = the actual server; the session must run clean end to end.
     srv = mock_server_factory(
         no_named_tool_choice_models={"deepseek-v4.1-flash-1017"},
         reasoning_passthrough_models={"deepseek-v4.1-flash-1017"},
@@ -279,8 +280,8 @@ async def test_ping_agentic_ok_against_full_thinking_mode_server(mock_server_fac
         )
     sample = stats[0].samples[0]
     assert sample.ok, sample.error
-    assert sample.turns == 2  # reasoning + tool turn → final answer
-    assert sample.chars is not None and sample.chars > 0  # reasoning counted
+    assert sample.turns == 2  # channel + tool turn → final answer
+    assert sample.chars is not None and sample.chars > 0  # the answer's content
 
 
 async def test_ping_agentic_multi_turn_single_file_per_turn(mock_server_serial_reader, monkeypatch):
@@ -404,6 +405,20 @@ def _thinking_tool_reply(name: str, args: dict, reasoning: str) -> ChatResult:
     return ChatResult(
         tool_calls=[ToolCall(id=f"call_{name}", name=name, arguments=json.dumps(args))],
         reasoning_content=reasoning,
+        reasoning_channel=True,
+        ttft_ms=1.0,
+        e2e_ms=1.0,
+        streamed=True,
+    )
+
+
+def _channel_tool_reply(name: str, args: dict) -> ChatResult:
+    # The thinking-mode marker WITHOUT thinking: the server streamed the
+    # reasoning channel empty on the tool turn (deepseek flash,
+    # reasoning_tokens: 0) — the field must still be passed back.
+    return ChatResult(
+        tool_calls=[ToolCall(id=f"call_{name}", name=name, arguments=json.dumps(args))],
+        reasoning_channel=True,
         ttft_ms=1.0,
         e2e_ms=1.0,
         streamed=True,
@@ -477,8 +492,10 @@ async def test_ping_continuation_passes_reasoning_back():
     # Thinking-mode wire contract (deepseek-v4.1-flash-1017): the assistant
     # tool_calls message handed back must carry the turn's reasoning_content
     # — dropping it is a 400 ("The `reasoning_content` in the thinking mode
-    # must be passed back to the API"). Classic models stream none, so the
-    # field must stay absent for them (wire shape unchanged).
+    # must be passed back to the API"). The FIELD's presence is the
+    # contract: even a tool turn that didn't think (empty channel,
+    # reasoning_tokens: 0) must pass an empty string back. Classic models
+    # expose no channel, so the field must stay absent for them.
     target = Target(model="m", scenario="agentic-basic")
     thinking = _ScriptedClient(
         [
@@ -493,7 +510,18 @@ async def test_ping_continuation_passes_reasoning_back():
     assistant = [m for m in thinking.requests[1] if m.get("role") == "assistant"][0]
     assert assistant["reasoning_content"] == "I should read the file first."
     assert assistant["tool_calls"]
-    # ... and a classic (reasoning-less) turn adds no field at all
+    # ... a thinking-mode turn that DIDN'T think still must carry the field
+    channel_only = _ScriptedClient(
+        [
+            _channel_tool_reply("read_file", {"path": "src/fib.py"}),
+            _answer_reply("src/fib.py defines fib; the magic constant is 42."),
+        ]
+    )
+    probe = await _run_scenario(channel_only, target, load_scenario("agentic-basic"))
+    assert probe["ok"] is True, probe["error"]
+    assistant = [m for m in channel_only.requests[1] if m.get("role") == "assistant"][0]
+    assert assistant["reasoning_content"] == ""
+    # ... and a classic (channel-less) turn adds no field at all
     classic = _ScriptedClient(
         [
             _tool_reply("read_file", {"path": "src/fib.py"}),
@@ -504,6 +532,27 @@ async def test_ping_continuation_passes_reasoning_back():
     assert probe["ok"] is True, probe["error"]
     assistant = [m for m in classic.requests[1] if m.get("role") == "assistant"][0]
     assert "reasoning_content" not in assistant
+
+
+async def test_ping_reasoning_required_is_sticky_per_session():
+    # The channel marker is sticky for the session: once ANY reply exposes
+    # the reasoning channel, every later continuation carries the field —
+    # earlier continuations were already sent and stay field-less (a
+    # classic turn followed by a thinking turn can't be rewritten).
+    client = _ScriptedClient(
+        [
+            _tool_reply("read_file", {"path": "src/fib.py"}),  # classic turn
+            _channel_tool_reply("read_file", {"path": "README.md"}),  # channel turn
+            _answer_reply("src/fib.py defines fib; the magic constant is 42."),
+        ]
+    )
+    target = Target(model="m", scenario="agentic-basic")
+    probe = await _run_scenario(client, target, load_scenario("agentic-basic"))
+    assert probe["ok"] is True, probe["error"]
+    turn3 = client.requests[2]
+    assistants = [m for m in turn3 if m.get("role") == "assistant"]
+    assert "reasoning_content" not in assistants[0]  # sent before the channel appeared
+    assert assistants[1]["reasoning_content"] == ""  # sticky: present from here on
 
 
 async def test_ping_agentic_pipeline_session(mock_server):
