@@ -92,7 +92,8 @@ async def test_ping_pingpong_is_a_real_scenario():
 
 
 async def test_ping_scenario_tools_without_required_tool_rejected():
-    # A scenario with tools must name one as required_tool (turn 1 forces it).
+    # A scenario with tools must name one as required_tool — the round's
+    # gate (the model must actually call it; nothing is forced at the API level).
     from llmping.scenario import READ_FILE_TOOL, Scenario, ScenarioError
 
     with pytest.raises(ScenarioError, match="required_tool"):
@@ -203,7 +204,7 @@ async def test_ping_agentic_basic_session(mock_server, monkeypatch):
         stats, _ = await run_ping(client, cfg, count=1, interval=0)
     sample = stats[0].samples[0]
     assert sample.ok, sample.error
-    assert sample.turns == 2  # forced tool turn + final answer
+    assert sample.turns == 2  # tool turn + final answer
     assert sample.ttft_ms is not None
     assert sample.chars is not None and sample.chars > 0
     assert sample.output_tokens is not None and sample.output_tokens > 0
@@ -215,6 +216,48 @@ async def test_ping_agentic_basic_session(mock_server, monkeypatch):
     assert len(tool_msgs) == 2
     blob = json.dumps(turn2)
     assert "src/fib.py" in blob and "README.md" in blob
+
+
+async def test_ping_tool_choice_is_auto_never_named(mock_server, monkeypatch):
+    # Never a named tool_choice: thinking-mode servers (deepseek-v4.1-flash-1017)
+    # reject one with HTTP 400 — the report that made ping drop forcing
+    # entirely. Tool scenarios send "auto" on every turn; the tool-less
+    # probe sends neither tools nor tool_choice (a tool_choice without
+    # tools is itself invalid).
+    async with LLMClient(mock_server.base_url) as client:
+        sent: list[tuple[object, object]] = []
+        orig = client.chat
+
+        async def chat_wrapper(model, messages, **kw):  # type: ignore[no-untyped-def]
+            sent.append((kw.get("tools"), kw.get("tool_choice")))
+            return await orig(model, messages, **kw)
+
+        monkeypatch.setattr(client, "chat", chat_wrapper)
+        stats, _ = await run_ping(client, _cfg(scenario="agentic-basic"), count=1, interval=0)
+        await run_ping(client, _cfg(), count=1, interval=0)  # the plain probe
+    assert stats[0].ok, stats[0].samples[0].error
+    assert len(sent) == 3  # two tool-session turns + one probe turn
+    for tools, choice in sent[:2]:
+        assert tools  # tools advertised...
+        assert choice == "auto"  # ...with auto choice, never a named dict
+    assert sent[2] == (None, None)  # the plain probe: no tools, no choice
+
+
+async def test_ping_agentic_ok_against_thinking_mode_server(mock_server_no_named_tool_choice):
+    # The reported bug: deepseek-v4.1-flash-1017 (thinking mode) 400s a
+    # named tool_choice, so every round was a transport loss. With "auto"
+    # the session runs clean against that server class — the gates, not
+    # the forcing, decide the round.
+    async with LLMClient(mock_server_no_named_tool_choice.base_url) as client:
+        stats, _ = await run_ping(
+            client,
+            _cfg(model="deepseek-v4.1-flash-1017", scenario="agentic-basic"),
+            count=1,
+            interval=0,
+        )
+    sample = stats[0].samples[0]
+    assert sample.ok, sample.error
+    assert sample.turns == 2  # tool turn + final answer
 
 
 async def test_ping_agentic_multi_turn_single_file_per_turn(mock_server_serial_reader, monkeypatch):
@@ -265,7 +308,7 @@ async def test_ping_agentic_thinking_only_is_loss(mock_server_think_only):
         stats, _ = await run_ping(client, cfg, count=1, interval=0)
     sample = stats[0].samples[0]
     assert sample.ok is False
-    assert sample.turns == 2  # forced tool turn + the empty thinking-only turn
+    assert sample.turns == 2  # tool turn + the empty thinking-only turn
     assert "no final answer" in sample.error
     # reasoning WAS streamed (chars sum it), yet the round is still a loss
     assert sample.chars is not None and sample.chars > 0

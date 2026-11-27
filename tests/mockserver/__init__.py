@@ -166,6 +166,7 @@ class MockOpenAIServer:
         serial_reader_models: set[str] | None = None,
         empty_models: set[str] | None = None,
         wrong_answer_models: set[str] | None = None,
+        no_named_tool_choice_models: set[str] | None = None,
         models: list[str] | None = None,
     ):
         self.first_chunk_ms = first_chunk_ms
@@ -175,6 +176,7 @@ class MockOpenAIServer:
         self.serial_reader_models = serial_reader_models or set()
         self.empty_models = empty_models or set()
         self.wrong_answer_models = wrong_answer_models or set()
+        self.no_named_tool_choice_models = no_named_tool_choice_models or set()
         # Order is significant: this is exactly what GET /models advertises.
         self.models = list(models) if models is not None else list(self.DEFAULT_MODELS)
 
@@ -248,6 +250,20 @@ def make_app(server: MockOpenAIServer | None = None) -> Any:
             forced_name = None
             if isinstance(tool_choice, dict) and tool_choice.get("type") == "function":
                 forced_name = (tool_choice.get("function") or {}).get("name")
+            if forced_name and model in srv.no_named_tool_choice_models:
+                # Thinking-mode validation, mirroring the real
+                # deepseek-v4.1-flash-1017 server: a named tool_choice is
+                # rejected outright — "use `auto` or `none`, or disable
+                # thinking". llmping never sends one (auto only), so ping
+                # runs clean against this server class.
+                await _send_error(
+                    scope,
+                    send,
+                    400,
+                    "Validation: `tool_choice` a named tool is not supported in "
+                    "thinking mode; use `auto` or `none`, or disable thinking",
+                )
+                return
             tool_name = forced_name or (tools[0]["function"]["name"] if tools else None)
             # Plan this exchange:
             #  - read_file: replay the still-unread mock files (from prior
@@ -260,7 +276,7 @@ def make_app(server: MockOpenAIServer | None = None) -> Any:
             #    then a content answer. The mocked executors on the ping side
             #    already validate the written source, so the session never
             #    stalls here.
-            #  - any other tool: the classic single forced call.
+            #  - any other tool: the classic single tool call.
             call_tool = None
             paths: list[str] = []
             tool_args: dict[str, Any] | None = None
@@ -369,7 +385,7 @@ async def _stream_chat(
         # read_file replays the planned unread files (parallel unless the
         # model is a serial reader taking one file per tool turn); agentic
         # emits one pipeline step per turn with its canned args; other
-        # forced tools stay single-call.
+        # named tools stay single-call.
         calls = _tool_calls_spec(call_tool, paths, tool_args)
         for idx, (cid, cname, cargs) in enumerate(calls):
             for i, piece in enumerate(_split(cargs, 4)):

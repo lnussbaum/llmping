@@ -111,7 +111,7 @@ llmping --provider local-vllm --model gpt-oss-120b        # 1 round of the defau
 llmping --provider local-vllm --model gpt-oss-120b --count 10 --interval 1.0
 llmping --provider prod --model m1 --count inf           # until Ctrl-C (exit 130); one llmping per model
 llmping --scenario                                        # list the valid scenario names, then exit
-llmping --provider prod --model gpt-oss-120b --scenario agentic-basic   # forced read_file (mocked) → answer
+llmping --provider prod --model gpt-oss-120b --scenario agentic-basic   # model must call read_file (mocked) → answer
 llmping --provider prod --model deepseek-v4-flash-0731 --scenario agentic  # read→write→compile→run pipeline (mocked)
 llmping --provider prod --model gpt-oss-120b --extra-body '{"reasoning_effort": "high"}'  # extra request body
 llmping --provider prod --model gpt-oss-120b --pad 8000   # grow the prompt; server-counted input tokens are reported
@@ -183,8 +183,10 @@ Tune it with `LLMPING_MOCK_FIRST_CHUNK_MS`, `LLMPING_MOCK_CHUNK_MS`, and the
 comma-separated model-name presets `LLMPING_MOCK_FAIL` (503),
 `LLMPING_MOCK_THINK_ONLY` (reasoning, no visible answer),
 `LLMPING_MOCK_SERIAL` (one file read per tool turn),
-`LLMPING_MOCK_EMPTY` (HTTP 200 with no content and no reasoning) and
-`LLMPING_MOCK_WRONG_ANSWER` (plausible text that fails the scenario's checks).
+`LLMPING_MOCK_EMPTY` (HTTP 200 with no content and no reasoning),
+`LLMPING_MOCK_WRONG_ANSWER` (plausible text that fails the scenario's
+checks) and `LLMPING_MOCK_NO_NAMED_TOOL_CHOICE` (thinking-mode validation:
+a named `tool_choice` is a 400).
 
 ## License
 

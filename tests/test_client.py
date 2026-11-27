@@ -147,9 +147,10 @@ async def test_output_tokens_none_without_usage(mock_server, monkeypatch):
 
 
 async def test_chat_stream_parallel_tool_calls(mock_server):
-    # read_file is forced → the mock emits TWO parallel calls (fib.py +
-    # README.md), mirroring the real gemma-4-31b server behaviour that broke
-    # the agentic session before the multi-call fix.
+    # read_file is requested by name → the mock emits TWO parallel calls
+    # (fib.py + README.md), mirroring the real gemma-4-31b server behaviour
+    # that broke the agentic session before the multi-call fix. (Ping
+    # itself never names a tool — this exercises the client passthrough.)
     async with LLMClient(mock_server.base_url) as c:
         res = await c.chat(
             "m",
@@ -168,6 +169,24 @@ async def test_error_status(mock_server_failing):
         with pytest.raises(RequestError) as exc_info:
             await c.chat("fail-model", [{"role": "user", "content": "hi"}])
         assert exc_info.value.status == 503
+
+
+async def test_named_tool_choice_400_on_thinking_mode_server(mock_server_no_named_tool_choice):
+    # Mock fidelity for the real deepseek-v4.1-flash-1017 validation: a
+    # named tool_choice in thinking mode is a 400 naming `tool_choice`
+    # ("use `auto` or `none`, or disable thinking"). Ping itself never
+    # sends one — this pins the server class the fix targets.
+    async with LLMClient(mock_server_no_named_tool_choice.base_url) as c:
+        with pytest.raises(RequestError) as exc_info:
+            await c.chat(
+                "deepseek-v4.1-flash-1017",
+                [{"role": "user", "content": "Read both files for me."}],
+                stream=True,
+                tools=[READ_FILE_TOOL.schema()],
+                tool_choice={"type": "function", "function": {"name": "read_file"}},
+            )
+        assert exc_info.value.status == 400
+        assert "tool_choice" in str(exc_info.value)
 
 
 async def test_models_list(mock_server):

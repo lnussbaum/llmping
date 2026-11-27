@@ -9,7 +9,9 @@ names) to inject 503s. Model-behaviour presets (comma-separated names):
 `LLMPING_MOCK_THINK_ONLY` — streams reasoning with no visible answer;
 `LLMPING_MOCK_EMPTY` — HTTP 200 with empty content *and* reasoning
 (the thinking-starved, chars=0 signature); `LLMPING_MOCK_WRONG_ANSWER` —
-a plausible-sounding reply that fails the scenario's fuzzy fact checks.
+a plausible-sounding reply that fails the scenario's fuzzy fact checks;
+`LLMPING_MOCK_NO_NAMED_TOOL_CHOICE` — thinking-mode validation (the
+deepseek-v4.1-flash-1017 behaviour): a named `tool_choice` is a 400.
 """
 
 from __future__ import annotations
@@ -40,6 +42,7 @@ def main() -> None:
         serial_reader_models=_names("LLMPING_MOCK_SERIAL"),
         empty_models=_names("LLMPING_MOCK_EMPTY"),
         wrong_answer_models=_names("LLMPING_MOCK_WRONG_ANSWER"),
+        no_named_tool_choice_models=_names("LLMPING_MOCK_NO_NAMED_TOOL_CHOICE"),
     )
     uvicorn.run(make_app(server), host=args.host, port=args.port, log_level="warning")
 

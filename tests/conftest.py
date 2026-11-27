@@ -110,6 +110,14 @@ def mock_server_wrong_answer(mock_server_factory: ServerFactory) -> _ServerContr
 
 
 @pytest.fixture
+def mock_server_no_named_tool_choice(mock_server_factory: ServerFactory) -> _ServerController:
+    # Thinking-mode server (the real deepseek-v4.1-flash-1017 validation):
+    # a named tool_choice is an HTTP 400 — "use `auto` or `none`, or disable
+    # thinking". ping never sends one, so sessions run clean against it.
+    return mock_server_factory(no_named_tool_choice_models={"deepseek-v4.1-flash-1017"})
+
+
+@pytest.fixture
 def providers_path(tmp_path, mock_server):
     p = tmp_path / "providers.yaml"
     p.write_text(

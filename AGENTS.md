@@ -113,10 +113,13 @@ no `config.yaml` — what to ping is given entirely on the command line.
   names via `LLMPING_MOCK_*`): `FAIL` → 503s, `THINK_ONLY` → reasoning with
   no visible answer, `SERIAL` → one file read per tool turn (qwen),
   `EMPTY` → HTTP 200 with 0 content AND 0 reasoning (the empty-response
-  loss), `WRONG_ANSWER` → plausible text that fails the scenario's fact checks.
+  loss), `WRONG_ANSWER` → plausible text that fails the scenario's fact
+  checks, `NO_NAMED_TOOL_CHOICE` → 400 on a named `tool_choice` (the
+  deepseek-v4.1-flash-1017 thinking-mode validation).
 - Conftest exposes one fixture per preset (`mock_server`, `mock_server_failing`,
   `mock_server_think_only`, `mock_server_serial_reader`, `mock_server_empty`,
-  `mock_server_wrong_answer`) — reuse them; don't hand-roll a server in a test.
+  `mock_server_wrong_answer`, `mock_server_no_named_tool_choice`) — reuse
+  them; don't hand-roll a server in a test.
   For a non-standard preset use `mock_server_factory(**preset_kwargs)`; every
   server it starts is stopped at teardown. The agentic-basic mock
   replays the *unread* mock files (`MOCK_FILES`: `src/fib.py` + `README.md`)
@@ -181,10 +184,15 @@ no `config.yaml` — what to ping is given entirely on the command line.
   `pingpong`) — each round is a
   **tool loop, not a fixed 2-turn script** (the tool-less `pingpong` probe
   is the single-turn special case of the same loop):
-  - Turn 1 forces the required tool (`tool_choice`); later turns keep the
-    tools available with auto `tool_choice`, so the model either calls a
-    tool again or answers (`max_turns` default 6 caps it, 8 for
-    `agentic`). A tool-less scenario forces nothing and needs no tools.
+  - Every turn advertises the tools with `tool_choice: "auto"` — **never a
+    named/forced choice**: thinking-mode servers (deepseek-v4.1-flash-1017)
+    reject one with HTTP 400, and there is deliberately no knob — `auto` is
+    always what's sent (`--extra-body '{"tool_choice": ...}'` still
+    overrides, as with any payload field). The scenario's prompt commands
+    the tool use and the round gates enforce it, so a model that answers
+    without calling the required tool loses the round (`max_turns` default
+    6 caps the loop, 8 for `agentic`). A tool-less scenario sends neither
+    tools nor `tool_choice`.
   - **Parallel and multi-turn tool calls are both handled**: every call the
     model emits — batched (gemma-4-31b read `src/fib.py` + `README.md` in
     one turn) or spread over turns (qwen-3.8-27b reads one file per turn) —
@@ -227,8 +235,8 @@ no `config.yaml` — what to ping is given entirely on the command line.
     tool results via `tool_results(messages)` (correlates assistant
     `tool_calls` ids with `tool` messages) — `compile` validates what the
     prior `write_source` reported written; `run` only succeeds after
-    `compile` ok. A server that ignores forced `tool_choice` loses every
-    round (exit 1). `--dump-traffic` writes one exchange per turn, so a
+    `compile` ok. A model that answers without calling the required tool
+    loses every round (exit 1). `--dump-traffic` writes one exchange per turn, so a
     `traffic-<seq>` file holds one line per turn.
 
 ## Commands on this box

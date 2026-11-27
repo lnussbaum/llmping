@@ -137,8 +137,10 @@ class Scenario:
     answer_checks: tuple[AnswerCheck, ...] = ()
 
     def __post_init__(self) -> None:
-        # The engine forces `required_tool` on turn 1, so a scenario with
-        # tools must name one; a scenario without tools is the plain probe.
+        # A scenario with tools must name one as required_tool — the round's
+        # ok gate demands the model actually calls it. Nothing is forced at
+        # the API level (tool_choice stays "auto"); a scenario without tools
+        # is the plain probe.
         if self.tools and not self.required_tool:
             raise ScenarioError(f"scenario {self.name!r}: has tools but no required_tool")
         if self.required_tool and self.required_tool not in {t.name for t in self.tools}:

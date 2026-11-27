@@ -178,16 +178,21 @@ async def _run_scenario(client: LLMClient, entry: Target, scenario: Scenario) ->
     script — or, for a tool-less scenario (the plain `pingpong` probe),
     a single turn.
 
-    - With tools: turn 1 forces `required_tool`; subsequent turns keep the
-      tools available but let the model choose (call again or answer).
+    - With tools: every turn advertises them with `tool_choice: "auto"` —
+      never a named/forced choice. Thinking-mode servers (e.g.
+      deepseek-v4.1-flash-1017) reject a named `tool_choice` with HTTP 400,
+      and there is deliberately no knob: `auto` is always what's sent. The
+      scenario's prompt commands the tool use and the round gates enforce
+      it, so a model that answers without calling `required_tool` loses
+      the round.
     - While the model emits tool calls, every call — parallel or spread over
       turns — is executed by the scenario's mock and handed back (thinking
       models like qwen-3.8-27b read one file per turn).
     - The session ends on a non-empty visible `content` answer; `reasoning_
       content` alone doesn't count. `max_turns` caps the loop (else loss).
 
-    Returns the probe dict (with `turns`); raises on transport loss of the
-    forced turn 1 only — later-turn transport errors become a loss.
+    Returns the probe dict (with `turns`); a transport failure on any turn
+    is a round loss (`turn N failed: …`), never an exception.
     """
     messages: list[dict[str, Any]] = []
     if scenario.system_prompt:
@@ -197,9 +202,10 @@ async def _run_scenario(client: LLMClient, entry: Target, scenario: Scenario) ->
     first_user = _pad(_nonce(scenario.user_prompt, entry.nonce), entry.padding)
     messages.append({"role": "user", "content": first_user})
     tools = [t.schema() for t in scenario.tools]
-    # None for the tool-less plain probe; __post_init__ guarantees that a
-    # scenario with tools names one of them as required_tool.
-    forced_tool = scenario.required_tool
+    # The round's gate, not a request knob: the model must CALL this tool
+    # (checked from its replies). Nothing is forced at the API level;
+    # __post_init__ guarantees a scenario with tools names one.
+    required_tool = scenario.required_tool
 
     ttft: float | None = None
     e2e = 0.0
@@ -207,7 +213,7 @@ async def _run_scenario(client: LLMClient, entry: Target, scenario: Scenario) ->
     output_tokens = 0
     cached_tokens = 0
     chars = 0
-    required_called = not forced_tool  # nothing to force for the plain probe
+    required_called = not required_tool  # nothing to gate for the plain probe
     used: set[str] = set()
     turns = 0
 
@@ -225,8 +231,6 @@ async def _run_scenario(client: LLMClient, entry: Target, scenario: Scenario) ->
         }
 
     for turn in range(1, scenario.max_turns + 1):
-        forced = turn == 1 and forced_tool is not None
-        choice = {"type": "function", "function": {"name": forced_tool}} if forced else None
         try:
             r = await client.chat(
                 entry.model,
@@ -234,16 +238,15 @@ async def _run_scenario(client: LLMClient, entry: Target, scenario: Scenario) ->
                 stream=True,
                 max_tokens=scenario.turn_max_tokens,
                 tools=tools or None,
-                tool_choice=choice,
+                # "auto" whenever tools are advertised — never a named
+                # choice (thinking-mode servers 400 on it). Omitted for the
+                # tool-less probe: a tool_choice without tools is invalid.
+                tool_choice="auto" if tools else None,
                 extra_body=entry.extra_body,
             )
         except RequestError as e:
-            if forced:
-                raise
             return _result(False, f"turn {turn} failed: {e}")
         except Exception as e:  # any transport-adjacent failure is a loss
-            if forced:
-                raise RequestError(str(e)) from e
             return _result(False, f"turn {turn} failed: {e}")
 
         turns = turn
@@ -261,13 +264,13 @@ async def _run_scenario(client: LLMClient, entry: Target, scenario: Scenario) ->
 
         if r.tool_calls:
             if not required_called:
-                if any(c.name == forced_tool for c in r.tool_calls):
+                if any(c.name == required_tool for c in r.tool_calls):
                     required_called = True
                 else:
                     names = [c.name for c in r.tool_calls]
                     return _result(
                         False,
-                        f"{forced_tool} not called (got: {names or 'none'})",
+                        f"{required_tool} not called (got: {names or 'none'})",
                     )
             used.update(c.name for c in r.tool_calls)
             messages.extend(_tool_continuation(scenario, r.tool_calls, history=messages))
@@ -279,7 +282,7 @@ async def _run_scenario(client: LLMClient, entry: Target, scenario: Scenario) ->
         # reasoning included. A non-empty answer must also pass the
         # scenario's fuzzy fact checks.
         if not required_called:
-            return _result(False, f"{forced_tool} not called (got: none)")
+            return _result(False, f"{required_tool} not called (got: none)")
         if scenario.required_tools:
             missing = [t for t in scenario.required_tools if t not in used]
             if missing:
@@ -297,17 +300,17 @@ async def _run_scenario(client: LLMClient, entry: Target, scenario: Scenario) ->
                 if missing:
                     return _result(False, "answer missing: " + ", ".join(missing))
             return _result(True, None)
-        if forced_tool is None:
+        if required_tool is None:
             # Plain probe: reasoning alone is still proof of life (chars
             # counts it); only the fully-empty reply — the thinking-starved
             # `tokens=N chars=0 ttft=None` signature — is a loss.
             if chars > 0:
                 return _result(True, None)
             return _result(False, "empty response (0 chars)")
-        return _result(False, f"no final answer after {forced_tool}")
+        return _result(False, f"no final answer after {required_tool}")
 
     # turn cap reached without a final answer
-    tail = f" after {forced_tool}" if forced_tool else ""
+    tail = f" after {required_tool}" if required_tool else ""
     return _result(False, f"no final answer{tail} (max_turns={scenario.max_turns} reached)")
 
 
@@ -360,6 +363,9 @@ async def run_ping(
                         turns=probe.get("turns"),
                     )
                 except RequestError as e:
+                    # Belt-and-suspenders: _run_scenario already wraps every
+                    # transport failure into a loss; if one still escapes,
+                    # it must not kill an inf run.
                     sample = Sample(model=entry.model, seq=seq, ok=False, error=str(e))
                 results[idx].samples.append(sample)
                 if on_sample is not None:
