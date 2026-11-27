@@ -132,7 +132,10 @@ class PingStats:
 
 
 def _tool_continuation(
-    scenario: Scenario, calls: list[ToolCall], history: History | None = None
+    scenario: Scenario,
+    calls: list[ToolCall],
+    history: History | None = None,
+    reasoning_content: str = "",
 ) -> list[dict[str, Any]]:
     """assistant tool_calls message + one mocked `tool` result per call.
 
@@ -141,21 +144,28 @@ def _tool_continuation(
     Each result comes from the scenario's mocked executor — no real I/O.
     Executors may inspect `history` (the conversation so far) to reason about
     earlier steps — e.g. compile validates what a prior write_source reported.
+
+    The assistant message carries the turn's `reasoning_content` when the
+    model streamed any: thinking-mode servers (deepseek-v4.1-flash-1017)
+    reject the continuation without it ("The `reasoning_content` in the
+    thinking mode must be passed back to the API"). Classic models stream
+    none, so the field is simply absent.
     """
-    msgs: list[dict[str, Any]] = [
-        {
-            "role": "assistant",
-            "content": None,
-            "tool_calls": [
-                {
-                    "id": c.id or f"call_{c.name}",
-                    "type": "function",
-                    "function": {"name": c.name, "arguments": c.arguments},
-                }
-                for c in calls
-            ],
-        }
-    ]
+    assistant: dict[str, Any] = {
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [
+            {
+                "id": c.id or f"call_{c.name}",
+                "type": "function",
+                "function": {"name": c.name, "arguments": c.arguments},
+            }
+            for c in calls
+        ],
+    }
+    if reasoning_content:
+        assistant["reasoning_content"] = reasoning_content
+    msgs: list[dict[str, Any]] = [assistant]
     for c in calls:
         call_id = c.id or f"call_{c.name}"
         try:
@@ -273,7 +283,14 @@ async def _run_scenario(client: LLMClient, entry: Target, scenario: Scenario) ->
                         f"{required_tool} not called (got: {names or 'none'})",
                     )
             used.update(c.name for c in r.tool_calls)
-            messages.extend(_tool_continuation(scenario, r.tool_calls, history=messages))
+            messages.extend(
+                _tool_continuation(
+                    scenario,
+                    r.tool_calls,
+                    history=messages,
+                    reasoning_content=r.reasoning_content,
+                )
+            )
             continue
 
         # No tool calls → this turn should be the final answer. Reasoning

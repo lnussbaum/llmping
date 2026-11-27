@@ -260,6 +260,29 @@ async def test_ping_agentic_ok_against_thinking_mode_server(mock_server_no_named
     assert sample.turns == 2  # tool turn + final answer
 
 
+async def test_ping_agentic_ok_against_full_thinking_mode_server(mock_server_factory):
+    # The real deepseek-v4.1-flash-1017 thinking mode chains BOTH validations:
+    # a named tool_choice → 400 (fixed by sending auto), and a continuation
+    # that drops the turn's reasoning_content → 400 (fixed by passing it
+    # back). Both presets on one model = the actual server; the session
+    # must run clean end to end, streaming reasoning on every tool turn.
+    srv = mock_server_factory(
+        no_named_tool_choice_models={"deepseek-v4.1-flash-1017"},
+        reasoning_passthrough_models={"deepseek-v4.1-flash-1017"},
+    )
+    async with LLMClient(srv.base_url) as client:
+        stats, _ = await run_ping(
+            client,
+            _cfg(model="deepseek-v4.1-flash-1017", scenario="agentic-basic"),
+            count=1,
+            interval=0,
+        )
+    sample = stats[0].samples[0]
+    assert sample.ok, sample.error
+    assert sample.turns == 2  # reasoning + tool turn → final answer
+    assert sample.chars is not None and sample.chars > 0  # reasoning counted
+
+
 async def test_ping_agentic_multi_turn_single_file_per_turn(mock_server_serial_reader, monkeypatch):
     # qwen scenario: the model reads ONE file per tool turn (fib.py, then
     # README.md) and only answers on turn 3. The loop must carry the
@@ -375,6 +398,18 @@ def _tool_reply(name: str, args: dict) -> ChatResult:
     )
 
 
+def _thinking_tool_reply(name: str, args: dict, reasoning: str) -> ChatResult:
+    # A thinking model's tool-call turn: reasoning_content precedes the call
+    # (the deepseek-v4.1-flash-1017 signature).
+    return ChatResult(
+        tool_calls=[ToolCall(id=f"call_{name}", name=name, arguments=json.dumps(args))],
+        reasoning_content=reasoning,
+        ttft_ms=1.0,
+        e2e_ms=1.0,
+        streamed=True,
+    )
+
+
 def _answer_reply(text: str) -> ChatResult:
     return ChatResult(content=text, ttft_ms=1.0, e2e_ms=1.0, streamed=True)
 
@@ -436,6 +471,39 @@ async def test_ping_agentic_compile_failure_is_loss():
     assert probe["ok"] is False
     assert "compile did not succeed" in probe["error"]
     assert "pritn" in probe["error"]  # surfaced the mocked compiler's error
+
+
+async def test_ping_continuation_passes_reasoning_back():
+    # Thinking-mode wire contract (deepseek-v4.1-flash-1017): the assistant
+    # tool_calls message handed back must carry the turn's reasoning_content
+    # — dropping it is a 400 ("The `reasoning_content` in the thinking mode
+    # must be passed back to the API"). Classic models stream none, so the
+    # field must stay absent for them (wire shape unchanged).
+    target = Target(model="m", scenario="agentic-basic")
+    thinking = _ScriptedClient(
+        [
+            _thinking_tool_reply(
+                "read_file", {"path": "src/fib.py"}, "I should read the file first."
+            ),
+            _answer_reply("src/fib.py defines fib; the magic constant is 42."),
+        ]
+    )
+    probe = await _run_scenario(thinking, target, load_scenario("agentic-basic"))
+    assert probe["ok"] is True, probe["error"]
+    assistant = [m for m in thinking.requests[1] if m.get("role") == "assistant"][0]
+    assert assistant["reasoning_content"] == "I should read the file first."
+    assert assistant["tool_calls"]
+    # ... and a classic (reasoning-less) turn adds no field at all
+    classic = _ScriptedClient(
+        [
+            _tool_reply("read_file", {"path": "src/fib.py"}),
+            _answer_reply("src/fib.py defines fib; the magic constant is 42."),
+        ]
+    )
+    probe = await _run_scenario(classic, target, load_scenario("agentic-basic"))
+    assert probe["ok"] is True, probe["error"]
+    assistant = [m for m in classic.requests[1] if m.get("role") == "assistant"][0]
+    assert "reasoning_content" not in assistant
 
 
 async def test_ping_agentic_pipeline_session(mock_server):

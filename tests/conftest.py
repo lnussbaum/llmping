@@ -118,6 +118,15 @@ def mock_server_no_named_tool_choice(mock_server_factory: ServerFactory) -> _Ser
 
 
 @pytest.fixture
+def mock_server_reasoning_passthrough(mock_server_factory: ServerFactory) -> _ServerController:
+    # The other half of the same thinking-mode server: an assistant message
+    # with tool_calls must carry its reasoning_content back — dropping it
+    # is an HTTP 400. The mock streams reasoning before tool calls, so the
+    # ping side has something to pass through.
+    return mock_server_factory(reasoning_passthrough_models={"deepseek-v4.1-flash-1017"})
+
+
+@pytest.fixture
 def providers_path(tmp_path, mock_server):
     p = tmp_path / "providers.yaml"
     p.write_text(

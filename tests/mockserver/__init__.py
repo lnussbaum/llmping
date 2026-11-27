@@ -46,6 +46,12 @@ def _reasoning_for(prompt: str) -> str:
     return ""
 
 
+# Deterministic reasoning a thinking-mode model streams BEFORE its tool call
+# (reasoning_passthrough_models): the ping side must hand it back on the
+# assistant tool_calls message, or the server rejects the continuation.
+_PLAN_REASONING = "Planning the tool call before answering."
+
+
 def _reply_for(prompt: str, model: str, srv: MockOpenAIServer) -> tuple[str, str]:
     """Deterministic (content, reasoning) for a plain (non-tool) reply,
     honouring the model-behaviour presets:
@@ -167,6 +173,7 @@ class MockOpenAIServer:
         empty_models: set[str] | None = None,
         wrong_answer_models: set[str] | None = None,
         no_named_tool_choice_models: set[str] | None = None,
+        reasoning_passthrough_models: set[str] | None = None,
         models: list[str] | None = None,
     ):
         self.first_chunk_ms = first_chunk_ms
@@ -177,6 +184,7 @@ class MockOpenAIServer:
         self.empty_models = empty_models or set()
         self.wrong_answer_models = wrong_answer_models or set()
         self.no_named_tool_choice_models = no_named_tool_choice_models or set()
+        self.reasoning_passthrough_models = reasoning_passthrough_models or set()
         # Order is significant: this is exactly what GET /models advertises.
         self.models = list(models) if models is not None else list(self.DEFAULT_MODELS)
 
@@ -264,6 +272,23 @@ def make_app(server: MockOpenAIServer | None = None) -> Any:
                     "thinking mode; use `auto` or `none`, or disable thinking",
                 )
                 return
+            if model in srv.reasoning_passthrough_models:
+                # Thinking-mode round-trip, mirroring the real
+                # deepseek-v4.1-flash-1017 server: an assistant message that
+                # carries tool_calls must carry its reasoning_content back —
+                # dropping it is rejected outright. llmping passes the turn's
+                # reasoning through, so sessions run clean here.
+                for m in messages:
+                    if m.get("role") == "assistant" and m.get("tool_calls"):
+                        if not m.get("reasoning_content"):
+                            await _send_error(
+                                scope,
+                                send,
+                                400,
+                                "Validation: The `reasoning_content` in the thinking "
+                                "mode must be passed back to the API.",
+                            )
+                            return
             tool_name = forced_name or (tools[0]["function"]["name"] if tools else None)
             # Plan this exchange:
             #  - read_file: replay the still-unread mock files (from prior
@@ -318,6 +343,8 @@ def make_app(server: MockOpenAIServer | None = None) -> Any:
                 calls = _tool_calls_spec(call_tool, paths, tool_args)
                 if calls:
                     message["content"] = None
+                    if model in srv.reasoning_passthrough_models:
+                        message["reasoning_content"] = _PLAN_REASONING
                     message["tool_calls"] = [
                         {
                             "id": cid,
@@ -387,6 +414,24 @@ async def _stream_chat(
         # emits one pipeline step per turn with its canned args; other
         # named tools stay single-call.
         calls = _tool_calls_spec(call_tool, paths, tool_args)
+        if model in srv.reasoning_passthrough_models:
+            # a thinking model reasons BEFORE calling: stream it so the
+            # ping side has something to pass back (and is validated on it)
+            await emit(
+                {
+                    "id": "chatcmpl-mock",
+                    "object": "chat.completion.chunk",
+                    "model": model,
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {"role": "assistant", "reasoning_content": _PLAN_REASONING},
+                            "finish_reason": None,
+                        }
+                    ],
+                }
+            )
+            await asyncio.sleep(srv.chunk_ms / 1000.0)
         for idx, (cid, cname, cargs) in enumerate(calls):
             for i, piece in enumerate(_split(cargs, 4)):
                 tool_delta: dict[str, Any] = {

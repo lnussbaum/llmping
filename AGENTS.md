@@ -115,10 +115,14 @@ no `config.yaml` — what to ping is given entirely on the command line.
   `EMPTY` → HTTP 200 with 0 content AND 0 reasoning (the empty-response
   loss), `WRONG_ANSWER` → plausible text that fails the scenario's fact
   checks, `NO_NAMED_TOOL_CHOICE` → 400 on a named `tool_choice` (the
-  deepseek-v4.1-flash-1017 thinking-mode validation).
+  deepseek-v4.1-flash-1017 thinking-mode validation),
+  `REASONING_PASSTHROUGH` → the other half of that server: streams
+  reasoning before tool calls and 400s a continuation whose assistant
+  tool_calls message drops it.
 - Conftest exposes one fixture per preset (`mock_server`, `mock_server_failing`,
   `mock_server_think_only`, `mock_server_serial_reader`, `mock_server_empty`,
-  `mock_server_wrong_answer`, `mock_server_no_named_tool_choice`) — reuse
+  `mock_server_wrong_answer`, `mock_server_no_named_tool_choice`,
+  `mock_server_reasoning_passthrough`) — reuse
   them; don't hand-roll a server in a test.
   For a non-standard preset use `mock_server_factory(**preset_kwargs)`; every
   server it starts is stopped at teardown. The agentic-basic mock
@@ -193,6 +197,12 @@ no `config.yaml` — what to ping is given entirely on the command line.
     without calling the required tool loses the round (`max_turns` default
     6 caps the loop, 8 for `agentic`). A tool-less scenario sends neither
     tools nor `tool_choice`.
+  - The assistant `tool_calls` message handed back carries the turn's
+    `reasoning_content` when the model streamed any — thinking-mode servers
+    (deepseek-v4.1-flash-1017) reject a continuation that drops it ("The
+    `reasoning_content` in the thinking mode must be passed back to the
+    API"). Classic models stream no reasoning, so the field is simply
+    absent and their wire shape is unchanged.
   - **Parallel and multi-turn tool calls are both handled**: every call the
     model emits — batched (gemma-4-31b read `src/fib.py` + `README.md` in
     one turn) or spread over turns (qwen-3.8-27b reads one file per turn) —

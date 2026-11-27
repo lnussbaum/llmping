@@ -189,6 +189,50 @@ async def test_named_tool_choice_400_on_thinking_mode_server(mock_server_no_name
         assert "tool_choice" in str(exc_info.value)
 
 
+async def test_reasoning_passthrough_required_on_thinking_mode_server(
+    mock_server_reasoning_passthrough,
+):
+    # Mock fidelity for the second deepseek-v4.1-flash-1017 validation: an
+    # assistant message that carries tool_calls must carry its
+    # reasoning_content back — dropping it is a 400 naming reasoning_content.
+    # The tool-call turn itself streams reasoning first, exactly like the
+    # real server, so ping has something to pass through.
+    async with LLMClient(mock_server_reasoning_passthrough.base_url) as c:
+        res = await c.chat(
+            "deepseek-v4.1-flash-1017",
+            [{"role": "user", "content": "Read both files for me."}],
+            stream=True,
+            tools=[READ_FILE_TOOL.schema()],
+            tool_choice="auto",
+        )
+        assert res.reasoning_content  # reasoning precedes the tool calls
+        assert res.tool_calls
+        with pytest.raises(RequestError) as exc_info:
+            await c.chat(
+                "deepseek-v4.1-flash-1017",
+                [
+                    {"role": "user", "content": "Read both files for me."},
+                    {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {"name": "read_file", "arguments": "{}"},
+                            }
+                        ],
+                    },
+                    {"role": "tool", "tool_call_id": "call_1", "content": "{}"},
+                ],
+                stream=True,
+                tools=[READ_FILE_TOOL.schema()],
+                tool_choice="auto",
+            )
+        assert exc_info.value.status == 400
+        assert "reasoning_content" in str(exc_info.value)
+
+
 async def test_models_list(mock_server):
     # GET {base_url}/models → the mock's advertised model IDs, in order.
     async with LLMClient(mock_server.base_url, "tok") as c:

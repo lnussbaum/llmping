@@ -11,7 +11,10 @@ names) to inject 503s. Model-behaviour presets (comma-separated names):
 (the thinking-starved, chars=0 signature); `LLMPING_MOCK_WRONG_ANSWER` —
 a plausible-sounding reply that fails the scenario's fuzzy fact checks;
 `LLMPING_MOCK_NO_NAMED_TOOL_CHOICE` — thinking-mode validation (the
-deepseek-v4.1-flash-1017 behaviour): a named `tool_choice` is a 400.
+deepseek-v4.1-flash-1017 behaviour): a named `tool_choice` is a 400;
+`LLMPING_MOCK_REASONING_PASSTHROUGH` — the other half of that server's
+thinking-mode contract: the assistant tool_calls message must carry its
+`reasoning_content` back (the mock streams reasoning before tool calls).
 """
 
 from __future__ import annotations
@@ -43,6 +46,7 @@ def main() -> None:
         empty_models=_names("LLMPING_MOCK_EMPTY"),
         wrong_answer_models=_names("LLMPING_MOCK_WRONG_ANSWER"),
         no_named_tool_choice_models=_names("LLMPING_MOCK_NO_NAMED_TOOL_CHOICE"),
+        reasoning_passthrough_models=_names("LLMPING_MOCK_REASONING_PASSTHROUGH"),
     )
     uvicorn.run(make_app(server), host=args.host, port=args.port, log_level="warning")
 
