@@ -570,6 +570,109 @@ async def test_ping_agentic_pipeline_session(mock_server):
     assert stats[0].stats()["loss_pct"] == 0.0
 
 
+async def test_ping_anthropic_pingpong(mock_server):
+    async with LLMClient(mock_server.base_url, api="anthropic") as client:
+        stats, _ = await run_ping(client, _cfg(), count=1, interval=0)
+    sample = stats[0].samples[0]
+    assert sample.ok, sample.error
+    assert sample.chars == 4  # "pong"
+
+
+async def test_ping_anthropic_agentic_basic(mock_server):
+    # Two parallel read_file tool_use blocks, then the answer: the wire
+    # translation must survive tool_use/tool_result round-tripping.
+    async with LLMClient(mock_server.base_url, api="anthropic") as client:
+        stats, _ = await run_ping(client, _cfg(scenario="agentic-basic"), count=1, interval=0)
+    sample = stats[0].samples[0]
+    assert sample.ok, sample.error
+    assert sample.turns == 2
+
+
+async def test_ping_anthropic_agentic_pipeline(mock_server):
+    async with LLMClient(mock_server.base_url, api="anthropic") as client:
+        stats, _ = await run_ping(client, _cfg(scenario="agentic"), count=1, interval=0)
+    sample = stats[0].samples[0]
+    assert sample.ok, sample.error
+    assert sample.turns == 5  # read → write → compile → run → answer
+    assert sample.input_tokens is not None and sample.input_tokens > 0
+
+
+async def test_ping_anthropic_thinking_only(mock_server_think_only):
+    # A thinking block with no visible text is still proof of life for the
+    # plain probe; chars counts the thinking channel.
+    async with LLMClient(mock_server_think_only.base_url, api="anthropic") as client:
+        stats, _ = await run_ping(client, _cfg("qwen-thinker"), count=1, interval=0)
+    sample = stats[0].samples[0]
+    assert sample.ok, sample.error
+    assert sample.chars is not None and sample.chars > 0
+
+
+async def test_ping_anthropic_empty(mock_server_empty):
+    async with LLMClient(mock_server_empty.base_url, api="anthropic") as client:
+        stats, _ = await run_ping(client, _cfg("empty-model"), count=1, interval=0)
+    sample = stats[0].samples[0]
+    assert not sample.ok
+    assert "empty response" in (sample.error or "")
+
+
+async def test_ping_anthropic_serial_reader(mock_server_serial_reader):
+    # One file read per turn, as qwen does; the tool loop must keep going.
+    async with LLMClient(mock_server_serial_reader.base_url, api="anthropic") as client:
+        stats, _ = await run_ping(client, _cfg("qwen-serial", "agentic-basic"), count=1, interval=0)
+    sample = stats[0].samples[0]
+    assert sample.ok, sample.error
+    assert sample.turns == 3  # fib, README, answer
+
+
+async def test_ping_responses_pingpong(mock_server):
+    async with LLMClient(mock_server.base_url, api="responses") as client:
+        stats, _ = await run_ping(client, _cfg(), count=1, interval=0)
+    sample = stats[0].samples[0]
+    assert sample.ok, sample.error
+    assert sample.chars == 4  # "pong"
+
+
+async def test_ping_responses_agentic_basic(mock_server):
+    async with LLMClient(mock_server.base_url, api="responses") as client:
+        stats, _ = await run_ping(client, _cfg(scenario="agentic-basic"), count=1, interval=0)
+    sample = stats[0].samples[0]
+    assert sample.ok, sample.error
+    assert sample.turns == 2
+
+
+async def test_ping_responses_agentic_pipeline(mock_server):
+    async with LLMClient(mock_server.base_url, api="responses") as client:
+        stats, _ = await run_ping(client, _cfg(scenario="agentic"), count=1, interval=0)
+    sample = stats[0].samples[0]
+    assert sample.ok, sample.error
+    assert sample.turns == 5  # read → write → compile → run → answer
+    assert sample.input_tokens is not None and sample.input_tokens > 0
+
+
+async def test_ping_responses_thinking_only(mock_server_think_only):
+    async with LLMClient(mock_server_think_only.base_url, api="responses") as client:
+        stats, _ = await run_ping(client, _cfg("qwen-thinker"), count=1, interval=0)
+    sample = stats[0].samples[0]
+    assert sample.ok, sample.error
+    assert sample.chars is not None and sample.chars > 0
+
+
+async def test_ping_responses_empty(mock_server_empty):
+    async with LLMClient(mock_server_empty.base_url, api="responses") as client:
+        stats, _ = await run_ping(client, _cfg("empty-model"), count=1, interval=0)
+    sample = stats[0].samples[0]
+    assert not sample.ok
+    assert "empty response" in (sample.error or "")
+
+
+async def test_ping_responses_serial_reader(mock_server_serial_reader):
+    async with LLMClient(mock_server_serial_reader.base_url, api="responses") as client:
+        stats, _ = await run_ping(client, _cfg("qwen-serial", "agentic-basic"), count=1, interval=0)
+    sample = stats[0].samples[0]
+    assert sample.ok, sample.error
+    assert sample.turns == 3  # fib, README, answer
+
+
 # --- --pad: inert padding grows the prompt; input tokens are reported ------
 
 

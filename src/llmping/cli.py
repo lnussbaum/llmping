@@ -36,6 +36,7 @@ from llmping.config import (
     Target,
     discover_providers,
     load_providers,
+    normalize_api,
 )
 from llmping.ping import ModelStats, PingStats, Sample, run_ping
 from llmping.scenario import DEFAULT_SCENARIO, SCENARIOS, ScenarioError, load_scenario
@@ -48,6 +49,7 @@ class PingReport(TypedDict):
 
     providers_path: str
     provider: str
+    api: str
     model: str
     scenario: str
     base_url: str
@@ -60,6 +62,7 @@ class ModelsReport(TypedDict):
     """`--list-models --format json` payload."""
 
     provider: str
+    api: str
     base_url: str
     models: list[str]
 
@@ -130,6 +133,8 @@ _SCENARIO_LISTING_IGNORES = (
     "--providers",
     "--provider",
     "-p",
+    "--api",
+    "-a",
     "--extra-body",
     "--count",
     "-c",
@@ -257,25 +262,36 @@ def _client(
     prov: ProviderEntry,
     timeout: float,
     dump_exchange: Callable[[dict[str, Any]], None] | None = None,
+    *,
+    api: str | None = None,
 ) -> LLMClient:
     # Connection (base_url + token) comes from the provider entry only —
     # providers.yaml or the LLMPING_BASE_URL*/LLMPING_TOKEN* env vars.
     # There are deliberately no --base-url/--token flags: secrets on a
-    # command line leak into shell history and ps.
-    return LLMClient(prov.base_url, prov.token, timeout=timeout, dump_exchange=dump_exchange)
+    # command line leak into shell history and ps. --api only overrides the
+    # wire protocol, never the endpoint or the token.
+    return LLMClient(
+        prov.base_url,
+        prov.token,
+        timeout=timeout,
+        api=api or prov.api,
+        dump_exchange=dump_exchange,
+    )
 
 
 def _list_models(
     prov: ProviderEntry,
     timeout: float,
     fmt: str,
+    *,
+    api: str | None = None,
 ) -> Never:
     """`llmping --list-models`: GET {base_url}/models, print the advertised
     model IDs, exit 0. A failed request (timeout / transport / HTTP error)
     prints the error and exits 1 — the provider did not answer, like a lost
     ping. Pure query: no run dir, no report, nothing pinged.
     """
-    client = _client(prov, timeout)
+    client = _client(prov, timeout, api=api)
 
     async def _fetch() -> list[str]:
         try:
@@ -291,6 +307,7 @@ def _list_models(
     if fmt == "json":
         payload: ModelsReport = {
             "provider": prov.name,
+            "api": client.api,
             "base_url": client.base_url,
             "models": names,
         }
@@ -333,6 +350,13 @@ def cli(
             "(default: $LLMPING_PROVIDER; when unset, a provider named "
             "'default' in providers.yaml)"
         ),
+    ),
+    api: str = typer.Option(
+        None,
+        "-a",
+        "--api",
+        help="Override the provider's protocol: openai | anthropic | responses "
+        "(aliases: chat, claude, resp)",
     ),
     model: list[str] = typer.Option(
         None,
@@ -418,6 +442,12 @@ def cli(
         # not a silent fallback that makes monitoring output look table-ish
         _err(f"--format must be 'table' or 'json', got {fmt!r}")
         _exit(2)  # never returns
+    if api is not None:
+        try:
+            api = normalize_api(api)
+        except ConfigError as exc:
+            _err(str(exc))
+            _exit(2)  # never returns
     console.quiet = fmt == "json"
 
     config, providers_path = _load_providers(providers)
@@ -447,7 +477,7 @@ def cli(
         ]
         if ignored:
             _warn(f"--list-models pings nothing — ignoring {', '.join(ignored)}")
-        _list_models(prov, timeout, fmt)  # never returns
+        _list_models(prov, timeout, fmt, api=api)  # never returns
     if not model:
         _err(
             "missing --model (or pass --list-models, or a bare --scenario, "
@@ -530,7 +560,7 @@ def cli(
                 f"({escape(sample.error or '')})[/]"
             )
 
-    client = _client(prov, timeout, dump.record)
+    client = _client(prov, timeout, dump.record, api=api)
 
     async def _run() -> tuple[list[PingStats], bool]:
         # Close the httpx client inside the very event loop that used it:
@@ -561,6 +591,7 @@ def cli(
     report: PingReport = {
         "providers_path": str(providers_path),
         "provider": prov.name,
+        "api": api or prov.api,
         "model": target.model,
         "scenario": scenario,
         "base_url": prov.base_url,

@@ -6,8 +6,13 @@ There is **no** `config.yaml`: what to ping is given on the command line
 targets to maintain.
 
     providers := providers!
-    provider  := { name!, base_url?, token? }
+    provider  := { name!, api?, base_url?, token? }
     target    := { model!, scenario?, extra_body? }   # built by the CLI, not YAML
+
+`api` selects the wire protocol: `openai` (the default, `/chat/completions`),
+`anthropic` (Messages API, `/messages`, `x-api-key` auth), or `responses`
+(OpenAI Responses API, `/responses`). Aliases such as `chat`, `claude`, and
+`resp` are normalised to those canonical names.
 
 `base_url` / `token` may be omitted from YAML; they then come from the
 environment (per-provider `LLMPING_BASE_URL_<NAME>` / `LLMPING_TOKEN_<NAME>`
@@ -25,7 +30,7 @@ from __future__ import annotations
 import os
 import re
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import yaml
 from pydantic import (
@@ -46,6 +51,37 @@ class ConfigError(Exception):
 
 
 _ENV_NAME_RE = re.compile(r"[^A-Z0-9]+")
+
+ApiName = Literal["openai", "anthropic", "responses"]
+
+# Canonical wire protocols + accepted aliases. Normalised with lowercase and
+# "_" -> "-", so `openai_responses`, `Claude`, etc. also work.
+API_ALIASES: dict[str, ApiName] = {
+    "openai": "openai",
+    "openai-chat": "openai",
+    "chat": "openai",
+    "chat-completions": "openai",
+    "anthropic": "anthropic",
+    "anthropic-messages": "anthropic",
+    "claude": "anthropic",
+    "messages": "anthropic",
+    "responses": "responses",
+    "openai-responses": "responses",
+    "oa-responses": "responses",
+    "resp": "responses",
+}
+
+
+def normalize_api(value: str) -> ApiName:
+    """Canonical api name for a provider value or `--api` override."""
+    key = value.strip().lower().replace("_", "-")
+    try:
+        return API_ALIASES[key]
+    except KeyError:
+        raise ConfigError(
+            f"unknown api {value!r} — use openai, anthropic, or responses "
+            "(aliases: chat, claude, resp, …)"
+        ) from None
 
 
 def _env_base_url(name: str) -> str | None:
@@ -77,8 +113,15 @@ class ProviderEntry(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     name: str = Field(min_length=1)
+    # Canonical wire protocol (aliases are normalised before validation).
+    api: ApiName = "openai"
     base_url: str = ""
     token: str = ""
+
+    @field_validator("api", mode="before")
+    @classmethod
+    def _api_alias(cls, value: Any) -> Any:
+        return normalize_api(value) if isinstance(value, str) else value
 
     @model_validator(mode="before")
     @classmethod

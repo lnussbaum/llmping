@@ -31,14 +31,13 @@ def _run_cli_from_tmp(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
 
 
-def _write_providers(tmp_path: Path, base_url: str, *, token: str = "sekret") -> Path:
+def _write_providers(
+    tmp_path: Path, base_url: str, *, token: str = "sekret", api: str | None = None
+) -> Path:
     pv = tmp_path / "providers.yaml"
+    api_line = f"    api: {api}\n" if api else ""
     pv.write_text(
-        f"""providers:
-  - name: mock
-    base_url: {base_url}
-    token: {token}
-"""
+        f"providers:\n  - name: mock\n{api_line}    base_url: {base_url}\n    token: {token}\n"
     )
     return pv
 
@@ -74,10 +73,26 @@ def test_ping_json_exit0(tmp_path, mock_server):
     report = json.loads(result.output)
     assert "command" not in report  # the JSON report carries no command field
     assert report["provider"] == "mock"
+    assert report["api"] == "openai"
     assert report["model"] == "mistral"
     assert report["scenario"] == "pingpong"  # the default, spelled out
     assert report["timestamp"]  # run start, ISO-8601 UTC
     assert report["stats"]["loss_pct"] == 0.0
+
+
+def test_ping_anthropic_agentic(tmp_path, mock_server):
+    pv = _write_providers(tmp_path, mock_server.base_url, api="anthropic")
+    result = runner.invoke(app, _ping_args(pv, model="m", extra=["--scenario", "agentic"]))
+    assert result.exit_code == 0, result.output
+    assert "0.0% loss" in result.output
+    assert "scenario: agentic" in result.output
+
+
+def test_list_models_anthropic(tmp_path, mock_server):
+    pv = _write_providers(tmp_path, mock_server.base_url, api="anthropic")
+    result = runner.invoke(app, ["--providers", str(pv), "--provider", "mock", "--list-models"])
+    assert result.exit_code == 0, result.output
+    assert "gpt-oss-120b" in result.output
 
 
 def test_ping_loss_exit1(tmp_path, mock_server_failing):
@@ -127,9 +142,82 @@ def test_list_models_json(tmp_path, mock_server):
     payload = json.loads(result.stdout)
     assert payload == {
         "provider": "mock",
+        "api": "openai",
         "base_url": mock_server.base_url,
         "models": ["gpt-oss-120b", "mistral-small-4-119b"],
     }
+
+
+def test_list_models_api_override(tmp_path, mock_server):
+    # The provider has no api (openai default); --api overrides it, and an
+    # alias is normalised to the canonical name in the report.
+    pv = _write_providers(tmp_path, mock_server.base_url)
+    result = runner.invoke(
+        app,
+        [
+            "--providers",
+            str(pv),
+            "--provider",
+            "mock",
+            "--api",
+            "claude",
+            "--format",
+            "json",
+            "--list-models",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["api"] == "anthropic"
+
+
+def test_api_override_uses_anthropic_wire(tmp_path, mock_server):
+    pv = _write_providers(tmp_path, mock_server.base_url)  # provider api = openai
+    result = runner.invoke(
+        app,
+        _ping_args(pv, model="m", extra=["--api", "anthropic", "--dump-traffic"]),
+    )
+    assert result.exit_code == 0, result.output
+    run_dir = next((tmp_path / "runs").iterdir())
+    lines = (run_dir / "traffic-000000.jsonl").read_text().splitlines()
+    urls = [json.loads(line)["request"]["url"] for line in lines]
+    assert any(url.endswith("/messages") for url in urls)
+
+
+def test_ping_responses_agentic(tmp_path, mock_server):
+    pv = _write_providers(tmp_path, mock_server.base_url, api="responses")
+    result = runner.invoke(app, _ping_args(pv, model="m", extra=["--scenario", "agentic"]))
+    assert result.exit_code == 0, result.output
+    assert "0.0% loss" in result.output
+
+
+def test_api_override_responses_wire(tmp_path, mock_server):
+    pv = _write_providers(tmp_path, mock_server.base_url)  # provider api = openai
+    result = runner.invoke(
+        app,
+        _ping_args(pv, model="m", extra=["--api", "resp", "--dump-traffic"]),
+    )
+    assert result.exit_code == 0, result.output
+    run_dir = next((tmp_path / "runs").iterdir())
+    lines = (run_dir / "traffic-000000.jsonl").read_text().splitlines()
+    urls = [json.loads(line)["request"]["url"] for line in lines]
+    assert any(url.endswith("/responses") for url in urls)
+
+
+def test_api_alias_override_in_report(tmp_path, mock_server):
+    pv = _write_providers(tmp_path, mock_server.base_url)
+    result = runner.invoke(
+        app,
+        _ping_args(pv, model="m", extra=["--api", "claude", "--format", "json"]),
+    )
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["api"] == "anthropic"
+
+
+def test_api_invalid_exit2(tmp_path, mock_server):
+    pv = _write_providers(tmp_path, mock_server.base_url)
+    result = runner.invoke(app, _ping_args(pv, model="m", extra=["--api", "gemini"]))
+    assert result.exit_code == 2
+    assert "unknown api" in (result.output + result.stderr)
 
 
 def test_list_models_combined_with_model_exit2(tmp_path, mock_server):

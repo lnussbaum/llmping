@@ -1,4 +1,7 @@
-"""Run the mock OpenAI server with uvicorn (CI loopback target).
+"""Run the mock LLM server with uvicorn (CI loopback target).
+
+It serves both dialects from the same base URL: OpenAI-compatible
+`POST /v1/chat/completions` and Anthropic `POST /v1/messages`.
 
     python -m tests.mockserver.serve --port 8321
 
@@ -32,7 +35,7 @@ def _names(env: str) -> set[str]:
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="llmping deterministic mock OpenAI server")
+    ap = argparse.ArgumentParser(description="llmping deterministic mock LLM server")
     ap.add_argument("--port", type=int, default=int(os.environ.get("LLMPING_MOCK_PORT", "8321")))
     ap.add_argument("--host", default=os.environ.get("LLMPING_MOCK_HOST", "127.0.0.1"))
     args = ap.parse_args()

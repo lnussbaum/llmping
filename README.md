@@ -90,7 +90,25 @@ providers:
   - name: prod
     base_url: https://api.example.fr/v1
     token: s3cr3t
+  - name: claude
+    api: anthropic            # Messages API: POST /messages, x-api-key
+    base_url: https://api.anthropic.com/v1
+    token: sk-ant-...
+  - name: openai-responses
+    api: responses            # Responses API: POST /responses
+    base_url: https://api.openai.com/v1
+    token: sk-...
 ```
+
+`api` defaults to `openai` (`/chat/completions`, `Authorization: Bearer`).
+Set `api: anthropic` for Claude's Messages API (`/messages`, `x-api-key` plus
+`anthropic-version`), or `api: responses` for OpenAI's Responses API
+(`/responses`). Aliases such as `chat`, `claude`, `resp`, and
+`openai-responses` are accepted and normalised in the report. Streaming,
+usage/cached tokens, `--list-models`, and all scenarios — including tool use —
+work on all three protocols. Anthropic thinking blocks and Responses
+reasoning items are counted in `chars=` but are not sent back on tool
+continuations, so extended thinking/reasoning with tools is not supported yet.
 
 Providers discovery: `--providers PATH` → `$LLMPING_PROVIDERS` →
 `./providers.yaml` → `~/.config/llmping/providers.yaml`
@@ -116,6 +134,7 @@ llmping --provider prod --model deepseek-v4-flash-0731 --scenario agentic  # rea
 llmping --provider prod --model gpt-oss-120b --extra-body '{"reasoning_effort": "high"}'  # extra request body
 llmping --provider prod --model gpt-oss-120b --pad 8000   # grow the prompt; server-counted input tokens are reported
 llmping --provider prod --model gpt-oss-120b --nonce --pad 8000   # + bust the KV cache: true cold prefill each round
+llmping --provider prod --api anthropic --model claude-sonnet-4-5  # override the provider's wire protocol for this run
 llmping --provider prod --list-models                    # query mode: list the provider's advertised models, then exit
 ```
 
@@ -124,7 +143,10 @@ uses `$LLMPING_PROVIDER`, else the provider named `default` in
 providers.yaml. One run pings **exactly one model** (`--model MODEL`);
 repeating `--model` is a usage error — run one llmping per model.
 
-Run flags: `--providers`, `--runs-dir`, `--dump-traffic` (log
+Run flags: `--providers`, `--api openai|anthropic|responses` (aliases such as
+`chat`, `claude`, and `resp` are accepted; overrides the provider's wire
+protocol for this run and for `--list-models`; the endpoint and token still
+come from providers.yaml), `--runs-dir`, `--dump-traffic` (log
 every HTTP exchange — raw + decoded — to
 `<runs-dir>/<provider>_<model>_<scenario>_<ts>/traffic-<seq>.jsonl`),
 `--pad N` (N chars of inert padding appended to the first user message —
@@ -134,13 +156,15 @@ the server's KV/prefix cache so every round pays a true cold prefill; the
 server-reported cached token count shows up as `cached=`),
 `--format table|json` (JSON prints the report on stdout, status on stderr).
 
-The JSON report carries `provider`, `model`, `scenario`, `base_url`,
+The JSON report carries `provider`, `api` (canonical), `model`, `scenario`, `base_url`,
 `providers_path`, `duration_s`, `timestamp` (run start, ISO-8601 UTC) and
 `stats` — sent/replies/loss_pct, e2e/ttft min-avg-max-mdev, tokens,
 input_tokens, cached_tokens, chars, turns — flat, not keyed by model.
+The `--list-models --format json` payload carries `provider`, `api`,
+`base_url`, and `models`.
 
 The CLI is one command — no subcommand.
-Short options: `-p` provider, `-m` model, `-s` scenario, `-c` count,
+Short options: `-p` provider, `-a` api, `-m` model, `-s` scenario, `-c` count,
 `-i` interval, `-t` timeout, `-d` dump-traffic, `-f` format, `-l`
 list-models, `-V` version, `-h` help (values attach too: `-mmistral`,
 `-fjson`).

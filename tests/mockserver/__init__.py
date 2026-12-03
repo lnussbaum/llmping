@@ -1,10 +1,11 @@
-"""Deterministic mock OpenAI-compatible server (test-only).
+"""Deterministic mock OpenAI-compatible + Anthropic Messages server (test-only).
 
 A pure-ASGI app with known ground truth: chunks emitted at exact intervals,
-deterministic tool-call responses, deterministic reasonings. Lives under
-`tests/` because its only consumer is the test suite (see conftest); it can
-still be run in-process with uvicorn as a GPU-free loopback target
-(`python -m tests.mockserver.serve --port 8321`).
+deterministic tool-call responses, deterministic reasonings. It serves both
+`POST /v1/chat/completions` (OpenAI shape) and `POST /v1/messages` (Anthropic
+shape) from the same presets. Lives under `tests/` because its only consumer
+is the test suite (see conftest); it can still be run in-process with uvicorn
+as a GPU-free loopback target (`python -m tests.mockserver.serve --port 8321`).
 """
 
 from __future__ import annotations
@@ -160,6 +161,620 @@ def _tool_calls_spec(
     return [("call_mock1", call_tool, json.dumps({"location": "Paris, France"}))]
 
 
+# --------------------------------------------------------------- anthropic
+
+
+def _anthropic_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    parts: list[str] = []
+    if isinstance(content, list):
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            if block.get("type") == "text":
+                parts.append(block.get("text", ""))
+            elif block.get("type") == "tool_result":
+                result = block.get("content")
+                if isinstance(result, str):
+                    parts.append(result)
+    return "\n".join(part for part in parts if part)
+
+
+def _anthropic_prompt(data: dict[str, Any]) -> str:
+    parts = [_anthropic_text(data.get("system"))]
+    for message in data.get("messages") or []:
+        parts.append(_anthropic_text(message.get("content")))
+    return "\n".join(part for part in parts if part)
+
+
+def _anthropic_used(messages: list) -> set[str]:
+    used: set[str] = set()
+    for message in messages:
+        if message.get("role") != "assistant":
+            continue
+        for block in message.get("content") or []:
+            if isinstance(block, dict) and block.get("type") == "tool_use":
+                used.add(block.get("name") or "")
+    return used
+
+
+def _anthropic_unread(messages: list) -> list[str]:
+    read: set[str] = set()
+    for message in messages:
+        if message.get("role") != "assistant":
+            continue
+        for block in message.get("content") or []:
+            if (
+                isinstance(block, dict)
+                and block.get("type") == "tool_use"
+                and block.get("name") == "read_file"
+            ):
+                path = (block.get("input") or {}).get("path")
+                if isinstance(path, str):
+                    read.add(path)
+    return [path for path in MOCK_FILES if path not in read]
+
+
+def _anthropic_next(messages: list) -> str | None:
+    used = _anthropic_used(messages)
+    for step in ("read_source", "write_source", "compile", "run"):
+        if step not in used:
+            return step
+    return None
+
+
+def _anthropic_usage(prompt_chars: int, completion_tokens: int, system_chars: int) -> dict:
+    return {
+        "input_tokens": max(1, prompt_chars // 4),
+        "output_tokens": max(1, completion_tokens),
+        "cache_read_input_tokens": max(0, system_chars // 4),
+    }
+
+
+async def _send_anthropic_json(
+    send, model: str, blocks: list[dict], usage: dict, stop_reason: str
+) -> None:
+    payload = {
+        "id": "msg_mock",
+        "type": "message",
+        "role": "assistant",
+        "model": model,
+        "content": blocks,
+        "stop_reason": stop_reason,
+        "usage": usage,
+    }
+    body = json.dumps(payload).encode()
+    await send(
+        {
+            "type": "http.response.start",
+            "status": 200,
+            "headers": [(b"content-type", b"application/json")],
+        }
+    )
+    await send({"type": "http.response.body", "body": body})
+
+
+async def _stream_anthropic(
+    send, srv, model: str, blocks: list[dict], usage: dict, stop_reason: str
+) -> None:
+    async def emit(event: str, obj: dict) -> None:
+        body = f"event: {event}\ndata: {json.dumps(obj)}\n\n".encode()
+        await send({"type": "http.response.body", "body": body, "more_body": True})
+
+    await send(
+        {
+            "type": "http.response.start",
+            "status": 200,
+            "headers": [(b"content-type", b"text/event-stream")],
+        }
+    )
+    await asyncio.sleep(srv.first_chunk_ms / 1000.0)
+    await emit(
+        "message_start",
+        {
+            "type": "message_start",
+            "message": {
+                "id": "msg_mock",
+                "type": "message",
+                "role": "assistant",
+                "model": model,
+                "content": [],
+                "stop_reason": None,
+                "usage": usage,
+            },
+        },
+    )
+    for index, block in enumerate(blocks):
+        btype = block.get("type")
+        if btype == "thinking":
+            await emit(
+                "content_block_start",
+                {
+                    "type": "content_block_start",
+                    "index": index,
+                    "content_block": {"type": "thinking", "thinking": "", "signature": ""},
+                },
+            )
+            await asyncio.sleep(srv.chunk_ms / 1000.0)
+            await emit(
+                "content_block_delta",
+                {
+                    "type": "content_block_delta",
+                    "index": index,
+                    "delta": {"type": "thinking_delta", "thinking": block.get("thinking", "")},
+                },
+            )
+        elif btype == "text":
+            await emit(
+                "content_block_start",
+                {
+                    "type": "content_block_start",
+                    "index": index,
+                    "content_block": {"type": "text", "text": ""},
+                },
+            )
+            for piece in _split(block.get("text", ""), 4):
+                await asyncio.sleep(srv.chunk_ms / 1000.0)
+                await emit(
+                    "content_block_delta",
+                    {
+                        "type": "content_block_delta",
+                        "index": index,
+                        "delta": {"type": "text_delta", "text": piece},
+                    },
+                )
+        elif btype == "tool_use":
+            await emit(
+                "content_block_start",
+                {
+                    "type": "content_block_start",
+                    "index": index,
+                    "content_block": {
+                        "type": "tool_use",
+                        "id": block.get("id"),
+                        "name": block.get("name"),
+                        "input": {},
+                    },
+                },
+            )
+            for piece in _split(json.dumps(block.get("input") or {}), 4):
+                await asyncio.sleep(srv.chunk_ms / 1000.0)
+                await emit(
+                    "content_block_delta",
+                    {
+                        "type": "content_block_delta",
+                        "index": index,
+                        "delta": {"type": "input_json_delta", "partial_json": piece},
+                    },
+                )
+        await emit("content_block_stop", {"type": "content_block_stop", "index": index})
+    await emit(
+        "message_delta",
+        {"type": "message_delta", "delta": {"stop_reason": stop_reason}, "usage": usage},
+    )
+    await emit("message_stop", {"type": "message_stop"})
+    await send({"type": "http.response.body", "body": b"", "more_body": False})
+
+
+async def _handle_anthropic(send, srv, data: dict[str, Any]) -> None:
+    model = data.get("model", "")
+    if model in srv.fail_models:
+        await _send_error(send, 503, f"model {model} is loading")
+        return
+    messages = data.get("messages") or []
+    prompt = _anthropic_prompt(data)
+    system_chars = len(_anthropic_text(data.get("system")))
+    tools = [tool for tool in (data.get("tools") or []) if isinstance(tool, dict)]
+    names = {tool.get("name") for tool in tools}
+    choice = data.get("tool_choice") or {}
+    forced = None
+    if isinstance(choice, dict) and choice.get("type") == "tool":
+        forced = choice.get("name")
+    if forced and model in srv.no_named_tool_choice_models:
+        await _send_error(
+            send,
+            400,
+            "Validation: `tool_choice` a named tool is not supported in "
+            "thinking mode; use `auto` or `none`, or disable thinking",
+        )
+        return
+
+    calls: list[tuple[str, str, dict]] = []
+    seq = len(messages)
+    if "write_source" in names:
+        step = _anthropic_next(messages)
+        if step:
+            calls = [(f"toolu_{seq}_{step}", step, _FIX_HELLO_ARGS[step])]
+    elif "read_file" in names:
+        paths = _anthropic_unread(messages)
+        if paths:
+            if model in srv.serial_reader_models:
+                paths = paths[:1]
+            calls = [
+                (f"toolu_{seq}_read{i + 1}", "read_file", {"path": path})
+                for i, path in enumerate(paths)
+            ]
+    elif names:
+        name = tools[0].get("name")
+        if name:
+            calls = [(f"toolu_{seq}_{name}", name, {"location": "Paris, France"})]
+
+    if calls:
+        blocks = [
+            {"type": "tool_use", "id": call_id, "name": name, "input": args}
+            for call_id, name, args in calls
+        ]
+        stop_reason = "tool_use"
+        completion_tokens = 8
+    else:
+        content, reasoning = _reply_for(prompt, model, srv)
+        blocks = []
+        if reasoning:
+            blocks.append({"type": "thinking", "thinking": reasoning, "signature": "mock"})
+        if content:
+            blocks.append({"type": "text", "text": content})
+        stop_reason = "end_turn"
+        completion_tokens = max(1, len(content) // 4)
+
+    usage = _anthropic_usage(len(prompt), completion_tokens, system_chars)
+    if data.get("stream"):
+        await _stream_anthropic(send, srv, model, blocks, usage, stop_reason)
+    else:
+        await _send_anthropic_json(send, model, blocks, usage, stop_reason)
+
+
+# --------------------------------------------------------------- responses
+
+
+def _responses_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    parts: list[str] = []
+    if isinstance(content, list):
+        for part in content:
+            if isinstance(part, dict) and part.get("type") in ("input_text", "output_text"):
+                parts.append(part.get("text", ""))
+    return "\n".join(part for part in parts if part)
+
+
+def _responses_prompt(data: dict[str, Any]) -> str:
+    parts = [_responses_text(data.get("instructions"))]
+    value = data.get("input")
+    if isinstance(value, str):
+        parts.append(value)
+    else:
+        for item in value or []:
+            if not isinstance(item, dict):
+                continue
+            if item.get("type") == "function_call_output":
+                parts.append(_responses_text(item.get("output")))
+            else:
+                parts.append(_responses_text(item.get("content")))
+    return "\n".join(part for part in parts if part)
+
+
+def _responses_used(items: list) -> set[str]:
+    used: set[str] = set()
+    for item in items:
+        if isinstance(item, dict) and item.get("type") == "function_call":
+            used.add(item.get("name") or "")
+    return used
+
+
+def _responses_unread(items: list) -> list[str]:
+    read: set[str] = set()
+    for item in items:
+        if not isinstance(item, dict) or item.get("type") != "function_call":
+            continue
+        if item.get("name") != "read_file":
+            continue
+        try:
+            args = json.loads(item.get("arguments") or "{}")
+        except (ValueError, TypeError):
+            args = {}
+        path = args.get("path") if isinstance(args, dict) else None
+        if isinstance(path, str):
+            read.add(path)
+    return [path for path in MOCK_FILES if path not in read]
+
+
+def _responses_next(items: list) -> str | None:
+    used = _responses_used(items)
+    for step in ("read_source", "write_source", "compile", "run"):
+        if step not in used:
+            return step
+    return None
+
+
+def _responses_usage(prompt_chars: int, completion_tokens: int, system_chars: int) -> dict:
+    return {
+        "input_tokens": max(1, prompt_chars // 4),
+        "output_tokens": max(1, completion_tokens),
+        "input_tokens_details": {"cached_tokens": max(0, system_chars // 4)},
+    }
+
+
+def _responses_item_text(content: str) -> dict:
+    return {
+        "type": "message",
+        "id": "msg_mock",
+        "role": "assistant",
+        "status": "completed",
+        "content": [{"type": "output_text", "text": content, "annotations": []}],
+    }
+
+
+def _responses_item_reasoning(text: str) -> dict:
+    return {
+        "type": "reasoning",
+        "id": "rs_mock",
+        "summary": [{"type": "summary_text", "text": text}],
+    }
+
+
+def _responses_item_call(call_id: str, name: str, args: dict) -> dict:
+    return {
+        "type": "function_call",
+        "id": f"fc_{call_id}",
+        "call_id": call_id,
+        "name": name,
+        "arguments": json.dumps(args),
+        "status": "completed",
+    }
+
+
+async def _send_responses_json(send, response: dict) -> None:
+    body = json.dumps(response).encode()
+    await send(
+        {
+            "type": "http.response.start",
+            "status": 200,
+            "headers": [(b"content-type", b"application/json")],
+        }
+    )
+    await send({"type": "http.response.body", "body": body})
+
+
+async def _stream_responses(send, srv, items: list[dict], usage: dict) -> None:
+    async def emit(event: str, obj: dict) -> None:
+        body = f"event: {event}\ndata: {json.dumps(obj)}\n\n".encode()
+        await send({"type": "http.response.body", "body": body, "more_body": True})
+
+    await send(
+        {
+            "type": "http.response.start",
+            "status": 200,
+            "headers": [(b"content-type", b"text/event-stream")],
+        }
+    )
+    await asyncio.sleep(srv.first_chunk_ms / 1000.0)
+    await emit(
+        "response.created",
+        {
+            "type": "response.created",
+            "response": {
+                "id": "resp_mock",
+                "object": "response",
+                "status": "in_progress",
+                "output": [],
+                "usage": None,
+            },
+        },
+    )
+    for index, item in enumerate(items):
+        kind = item.get("type")
+        item_id = item.get("id") or f"item_{index}"
+        if kind == "reasoning":
+            await emit(
+                "response.output_item.added",
+                {
+                    "type": "response.output_item.added",
+                    "output_index": index,
+                    "item": {"type": "reasoning", "id": item_id, "summary": []},
+                },
+            )
+            await asyncio.sleep(srv.chunk_ms / 1000.0)
+            text = "".join(
+                part.get("text", "") for part in item.get("summary") or [] if isinstance(part, dict)
+            )
+            await emit(
+                "response.reasoning_summary_text.delta",
+                {
+                    "type": "response.reasoning_summary_text.delta",
+                    "item_id": item_id,
+                    "output_index": index,
+                    "summary_index": 0,
+                    "delta": text,
+                },
+            )
+            await emit(
+                "response.output_item.done",
+                {"type": "response.output_item.done", "output_index": index, "item": item},
+            )
+        elif kind == "message":
+            await emit(
+                "response.output_item.added",
+                {
+                    "type": "response.output_item.added",
+                    "output_index": index,
+                    "item": {
+                        "type": "message",
+                        "id": item_id,
+                        "role": "assistant",
+                        "status": "in_progress",
+                        "content": [],
+                    },
+                },
+            )
+            text = "".join(
+                part.get("text", "") for part in item.get("content") or [] if isinstance(part, dict)
+            )
+            for piece in _split(text, 4):
+                await asyncio.sleep(srv.chunk_ms / 1000.0)
+                await emit(
+                    "response.output_text.delta",
+                    {
+                        "type": "response.output_text.delta",
+                        "item_id": item_id,
+                        "output_index": index,
+                        "content_index": 0,
+                        "delta": piece,
+                    },
+                )
+            await emit(
+                "response.output_text.done",
+                {
+                    "type": "response.output_text.done",
+                    "item_id": item_id,
+                    "output_index": index,
+                    "content_index": 0,
+                    "text": text,
+                },
+            )
+            await emit(
+                "response.output_item.done",
+                {"type": "response.output_item.done", "output_index": index, "item": item},
+            )
+        elif kind == "function_call":
+            await emit(
+                "response.output_item.added",
+                {
+                    "type": "response.output_item.added",
+                    "output_index": index,
+                    "item": {
+                        "type": "function_call",
+                        "id": item_id,
+                        "call_id": item.get("call_id"),
+                        "name": item.get("name"),
+                        "arguments": "",
+                        "status": "in_progress",
+                    },
+                },
+            )
+            args = item.get("arguments") or "{}"
+            for piece in _split(args, 4):
+                await asyncio.sleep(srv.chunk_ms / 1000.0)
+                await emit(
+                    "response.function_call_arguments.delta",
+                    {
+                        "type": "response.function_call_arguments.delta",
+                        "item_id": item_id,
+                        "output_index": index,
+                        "delta": piece,
+                    },
+                )
+            await emit(
+                "response.function_call_arguments.done",
+                {
+                    "type": "response.function_call_arguments.done",
+                    "item_id": item_id,
+                    "output_index": index,
+                    "arguments": args,
+                },
+            )
+            await emit(
+                "response.output_item.done",
+                {"type": "response.output_item.done", "output_index": index, "item": item},
+            )
+    await emit(
+        "response.completed",
+        {
+            "type": "response.completed",
+            "response": {
+                "id": "resp_mock",
+                "object": "response",
+                "status": "completed",
+                "output": items,
+                "usage": usage,
+            },
+        },
+    )
+    await send({"type": "http.response.body", "body": b"", "more_body": False})
+
+
+async def _handle_responses(send, srv, data: dict[str, Any]) -> None:
+    model = data.get("model", "")
+    if model in srv.fail_models:
+        await _send_error(send, 503, f"model {model} is loading")
+        return
+    items_in = data.get("input") or []
+    if isinstance(items_in, str):
+        items_in = [{"role": "user", "content": items_in}]
+    prompt = _responses_prompt({**data, "input": items_in})
+    system_chars = len(_responses_text(data.get("instructions")))
+    tools = [tool for tool in (data.get("tools") or []) if isinstance(tool, dict)]
+    names = {tool.get("name") for tool in tools}
+    choice = data.get("tool_choice") or {}
+    forced = None
+    if isinstance(choice, dict) and choice.get("type") == "function":
+        forced = choice.get("name")
+    if forced and model in srv.no_named_tool_choice_models:
+        await _send_error(
+            send,
+            400,
+            "Validation: a named tool_choice is not supported in thinking mode",
+        )
+        return
+
+    calls: list[tuple[str, str, dict]] = []
+    seq = len(items_in)
+    if "write_source" in names:
+        step = _responses_next(items_in)
+        if step:
+            calls = [(f"call_{seq}_{step}", step, _FIX_HELLO_ARGS[step])]
+    elif "read_file" in names:
+        paths = _responses_unread(items_in)
+        if paths:
+            if model in srv.serial_reader_models:
+                paths = paths[:1]
+            calls = [
+                (f"call_{seq}_read{i + 1}", "read_file", {"path": path})
+                for i, path in enumerate(paths)
+            ]
+    elif names:
+        name = tools[0].get("name")
+        if name:
+            calls = [(f"call_{seq}_{name}", name, {"location": "Paris, France"})]
+
+    if calls:
+        output = [_responses_item_call(call_id, name, args) for call_id, name, args in calls]
+        completion_tokens = 8
+    else:
+        content, reasoning = _reply_for(prompt, model, srv)
+        output = []
+        if reasoning:
+            output.append(_responses_item_reasoning(reasoning))
+        if content:
+            output.append(_responses_item_text(content))
+        completion_tokens = max(1, len(content) // 4)
+
+    usage = _responses_usage(len(prompt), completion_tokens, system_chars)
+    response = {
+        "id": "resp_mock",
+        "object": "response",
+        "status": "completed",
+        "output": output,
+        "usage": usage,
+    }
+    if data.get("stream"):
+        await _stream_responses(send, srv, output, usage)
+    else:
+        await _send_responses_json(send, response)
+
+
+async def _send_error(send, status: int, message: str) -> None:
+    body = json.dumps({"error": {"message": message}}).encode()
+    await send(
+        {
+            "type": "http.response.start",
+            "status": status,
+            "headers": [(b"content-type", b"application/json")],
+        }
+    )
+    await send({"type": "http.response.body", "body": body})
+
+
 class MockOpenAIServer:
     """Config for the mock: chunk timing and error injection."""
 
@@ -193,17 +808,6 @@ class MockOpenAIServer:
 
 def make_app(server: MockOpenAIServer | None = None) -> Any:
     srv = server or MockOpenAIServer()
-
-    async def _send_error(scope, send, status: int, message: str) -> None:
-        body = json.dumps({"error": {"message": message}}).encode()
-        await send(
-            {
-                "type": "http.response.start",
-                "status": status,
-                "headers": [(b"content-type", b"application/json")],
-            }
-        )
-        await send({"type": "http.response.body", "body": body})
 
     async def _read_body(receive) -> bytes:
         body = b""
@@ -245,11 +849,19 @@ def make_app(server: MockOpenAIServer | None = None) -> Any:
 
         body = await _read_body(receive)
 
+        if method == "POST" and path == "/v1/messages":
+            await _handle_anthropic(send, srv, json.loads(body.decode()))
+            return
+
+        if method == "POST" and path == "/v1/responses":
+            await _handle_responses(send, srv, json.loads(body.decode()))
+            return
+
         if method == "POST" and path == "/v1/chat/completions":
             chat_data: dict[str, Any] = json.loads(body.decode())
             model = chat_data.get("model", "")
             if model in srv.fail_models:
-                await _send_error(scope, send, 503, f"model {model} is loading")
+                await _send_error(send, 503, f"model {model} is loading")
                 return
             messages = chat_data.get("messages", [])
             prompt = _prompt_from(messages)
@@ -267,7 +879,6 @@ def make_app(server: MockOpenAIServer | None = None) -> Any:
                 # thinking". llmping never sends one (auto only), so ping
                 # runs clean against this server class.
                 await _send_error(
-                    scope,
                     send,
                     400,
                     "Validation: `tool_choice` a named tool is not supported in "
@@ -285,7 +896,6 @@ def make_app(server: MockOpenAIServer | None = None) -> Any:
                     if m.get("role") == "assistant" and m.get("tool_calls"):
                         if "reasoning_content" not in m:
                             await _send_error(
-                                scope,
                                 send,
                                 400,
                                 "Validation: The `reasoning_content` in the thinking "
@@ -378,7 +988,7 @@ def make_app(server: MockOpenAIServer | None = None) -> Any:
                 await send({"type": "http.response.body", "body": bytes_})
             return
 
-        await _send_error(scope, send, 404, f"not found: {method} {path}")
+        await _send_error(send, 404, f"not found: {method} {path}")
 
     return app
 

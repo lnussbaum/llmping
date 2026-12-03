@@ -1,7 +1,7 @@
 """Async httpx core: manual SSE parsing,
 client-side timestamps, NO silent retries — a retry would corrupt latency
-and loss semantics. All traffic goes over httpx (chat completions and
-model listing).
+and loss semantics. All traffic goes over httpx: OpenAI chat completions,
+Anthropic Messages, or OpenAI Responses, plus model listing.
 """
 
 from __future__ import annotations
@@ -18,6 +18,7 @@ import httpx
 from llmping.rundir import redact_headers
 
 DEFAULT_TIMEOUT = 60.0
+ANTHROPIC_VERSION = "2023-06-01"
 
 
 class RequestError(Exception):
@@ -92,20 +93,320 @@ class ChatResult:
         return None
 
 
+def _anthropic_request(payload: dict[str, Any]) -> dict[str, Any]:
+    """Translate the internal OpenAI-shaped payload to Anthropic Messages.
+
+    The scenario layer keeps speaking the OpenAI shape (assistant tool_calls,
+    role="tool" results); only the wire format changes. Assistant tool_calls
+    become tool_use blocks; consecutive tool results become one user message
+    of tool_result blocks (Anthropic's required shape).
+    """
+    messages: list[dict[str, Any]] = []
+    system_parts: list[str] = []
+    pending_results: list[dict[str, Any]] = []
+
+    def flush_results() -> None:
+        if pending_results:
+            messages.append({"role": "user", "content": list(pending_results)})
+            pending_results.clear()
+
+    for message in payload.get("messages") or []:
+        role = message.get("role")
+        content = message.get("content")
+        if role == "system":
+            if content:
+                system_parts.append(str(content))
+            continue
+        if role == "tool":
+            pending_results.append(
+                {
+                    "type": "tool_result",
+                    "tool_use_id": message.get("tool_call_id") or "",
+                    "content": content if isinstance(content, str) else json.dumps(content),
+                }
+            )
+            continue
+        flush_results()
+        if role == "assistant":
+            blocks: list[dict[str, Any]] = []
+            if content:
+                blocks.append({"type": "text", "text": content})
+            for call in message.get("tool_calls") or []:
+                fn = call.get("function") or {}
+                try:
+                    args = json.loads(fn.get("arguments") or "{}")
+                except (ValueError, TypeError):
+                    args = {}
+                if not isinstance(args, dict):
+                    args = {}
+                blocks.append(
+                    {
+                        "type": "tool_use",
+                        "id": call.get("id") or f"toolu_{len(messages)}_{len(blocks)}",
+                        "name": fn.get("name") or "",
+                        "input": args,
+                    }
+                )
+            messages.append(
+                {"role": "assistant", "content": blocks or [{"type": "text", "text": ""}]}
+            )
+        else:
+            messages.append(
+                {"role": "user", "content": content if isinstance(content, str) else content or ""}
+            )
+    flush_results()
+
+    request: dict[str, Any] = {
+        "model": payload["model"],
+        "messages": messages,
+        "max_tokens": payload.get("max_tokens") or payload.get("max_completion_tokens") or 4096,
+        "stream": bool(payload.get("stream")),
+    }
+    if system_parts:
+        request["system"] = "\n\n".join(system_parts)
+    tools = payload.get("tools")
+    if tools is not None:
+        request["tools"] = [
+            {
+                "name": (tool.get("function") or {}).get("name") or "",
+                "description": (tool.get("function") or {}).get("description") or "",
+                "input_schema": (tool.get("function") or {}).get("parameters")
+                or {"type": "object", "properties": {}},
+            }
+            for tool in tools
+        ]
+    choice = payload.get("tool_choice")
+    if choice is not None:
+        if choice == "auto":
+            request["tool_choice"] = {"type": "auto"}
+        elif choice == "none":
+            request["tool_choice"] = {"type": "none"}
+        elif choice == "required":
+            request["tool_choice"] = {"type": "any"}
+        elif isinstance(choice, dict) and choice.get("type") == "function":
+            request["tool_choice"] = {
+                "type": "tool",
+                "name": (choice.get("function") or {}).get("name") or "",
+            }
+    if payload.get("stop") is not None:
+        stop = payload["stop"]
+        request["stop_sequences"] = [stop] if isinstance(stop, str) else stop
+    for key in ("temperature", "top_p", "top_k", "thinking", "metadata"):
+        if payload.get(key) is not None:
+            request[key] = payload[key]
+    # Preserve fields arriving through --extra-body (e.g. top_p) while
+    # dropping the OpenAI-only knobs Anthropic would reject.
+    openai_only = {
+        "model",
+        "messages",
+        "stream",
+        "max_tokens",
+        "max_completion_tokens",
+        "tools",
+        "tool_choice",
+        "temperature",
+        "seed",
+        "stop",
+        "response_format",
+        "stream_options",
+    }
+    for key, value in payload.items():
+        if key not in openai_only and key not in request and value is not None:
+            request[key] = value
+    return request
+
+
+def _merge_usage(result: ChatResult, raw: Any) -> None:
+    """Merge an Anthropic usage block (message_start or message_delta)."""
+    if not isinstance(raw, dict):
+        return
+    usage = result.usage or Usage()
+    completion = _int_or_none(raw.get("output_tokens"))
+    prompt = _int_or_none(raw.get("input_tokens"))
+    cached = _int_or_none(raw.get("cache_read_input_tokens"))
+    if completion is not None:
+        usage.completion_tokens = completion
+    if prompt is not None:
+        usage.prompt_tokens = prompt
+    if cached is not None:
+        usage.cached_tokens = cached
+    result.usage = usage
+    result.usage_source = "server"
+
+
+def _responses_request(payload: dict[str, Any]) -> dict[str, Any]:
+    """Translate the internal OpenAI-chat-shaped payload to the Responses API.
+
+    `messages` become `input` items: user strings, assistant function_call
+    items, and function_call_output items. The system prompt becomes
+    `instructions`; max_tokens becomes max_output_tokens. `store: false` is
+    the default so a probe does not leave conversations on the server.
+    """
+    items: list[dict[str, Any]] = []
+    system_parts: list[str] = []
+    for message in payload.get("messages") or []:
+        role = message.get("role")
+        content = message.get("content")
+        if role == "system":
+            if content:
+                system_parts.append(str(content))
+            continue
+        if role == "tool":
+            items.append(
+                {
+                    "type": "function_call_output",
+                    "call_id": message.get("tool_call_id") or "",
+                    "output": content if isinstance(content, str) else json.dumps(content),
+                }
+            )
+            continue
+        if role == "assistant":
+            if content:
+                items.append(
+                    {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": content}],
+                    }
+                )
+            for call in message.get("tool_calls") or []:
+                fn = call.get("function") or {}
+                items.append(
+                    {
+                        "type": "function_call",
+                        "call_id": call.get("id") or f"call_{len(items)}",
+                        "name": fn.get("name") or "",
+                        "arguments": fn.get("arguments") or "{}",
+                    }
+                )
+        else:
+            items.append(
+                {"role": "user", "content": content if isinstance(content, str) else content or ""}
+            )
+
+    request: dict[str, Any] = {
+        "model": payload["model"],
+        "input": items,
+        "max_output_tokens": payload.get("max_tokens")
+        or payload.get("max_completion_tokens")
+        or 4096,
+        "stream": bool(payload.get("stream")),
+        "store": bool(payload.get("store", False)),
+    }
+    if system_parts:
+        request["instructions"] = "\n\n".join(system_parts)
+    tools = payload.get("tools")
+    if tools is not None:
+        request["tools"] = [
+            {
+                "type": "function",
+                "name": (tool.get("function") or {}).get("name") or "",
+                "description": (tool.get("function") or {}).get("description") or "",
+                "parameters": (tool.get("function") or {}).get("parameters")
+                or {"type": "object", "properties": {}},
+                "strict": False,
+            }
+            for tool in tools
+        ]
+    choice = payload.get("tool_choice")
+    if choice is not None:
+        if choice in ("auto", "none", "required"):
+            request["tool_choice"] = choice
+        elif isinstance(choice, dict) and choice.get("type") == "function":
+            request["tool_choice"] = {
+                "type": "function",
+                "name": (choice.get("function") or {}).get("name") or "",
+            }
+    for key in ("temperature", "top_p", "reasoning", "text", "metadata", "parallel_tool_calls"):
+        if payload.get(key) is not None:
+            request[key] = payload[key]
+    chat_only = {
+        "model",
+        "messages",
+        "stream",
+        "max_tokens",
+        "max_completion_tokens",
+        "tools",
+        "tool_choice",
+        "temperature",
+        "seed",
+        "stop",
+        "response_format",
+        "stream_options",
+    }
+    for key, value in payload.items():
+        if key not in chat_only and key not in request and value is not None:
+            request[key] = value
+    return request
+
+
+def _responses_arguments(value: Any) -> str:
+    return value if isinstance(value, str) else json.dumps(value or {})
+
+
+def _merge_responses_usage(result: ChatResult, raw: Any) -> None:
+    if not isinstance(raw, dict):
+        return
+    details = raw.get("input_tokens_details")
+    cached = details.get("cached_tokens") if isinstance(details, dict) else None
+    usage = result.usage or Usage()
+    completion = _int_or_none(raw.get("output_tokens"))
+    prompt = _int_or_none(raw.get("input_tokens"))
+    cached_count = _int_or_none(cached)
+    if completion is not None:
+        usage.completion_tokens = completion
+    if prompt is not None:
+        usage.prompt_tokens = prompt
+    if cached_count is not None:
+        usage.cached_tokens = cached_count
+    result.usage = usage
+    result.usage_source = "server"
+
+
+def _parse_responses_output(result: ChatResult, output: Any) -> None:
+    for item in output or []:
+        if not isinstance(item, dict):
+            continue
+        kind = item.get("type")
+        if kind == "message":
+            for part in item.get("content") or []:
+                if isinstance(part, dict) and part.get("type") == "output_text":
+                    result.content += part.get("text") or ""
+        elif kind == "function_call":
+            result.tool_calls.append(
+                ToolCall(
+                    id=item.get("call_id") or item.get("id"),
+                    name=item.get("name") or "",
+                    arguments=_responses_arguments(item.get("arguments")),
+                )
+            )
+        elif kind == "reasoning":
+            result.reasoning_channel = True
+            for part in item.get("summary") or []:
+                if isinstance(part, dict) and part.get("type") == "summary_text":
+                    result.reasoning_content += part.get("text") or ""
+            for part in item.get("content") or []:
+                if isinstance(part, dict) and part.get("type") == "reasoning_text":
+                    result.reasoning_content += part.get("text") or ""
+
+
 class LLMClient:
     """One async httpx client for ping. base_url is the API prefix; the
-    endpoints are `/chat/completions` (ping) and `/models` (--list-models)."""
+    chat endpoint is `/chat/completions` (OpenAI), `/messages` (Anthropic),
+    or `/responses` (OpenAI Responses); `--list-models` uses `/models`."""
 
     def __init__(
         self,
         base_url: str,
         token: str = "",
         timeout: float = DEFAULT_TIMEOUT,
+        api: str = "openai",
         dump_exchange: Callable[[dict[str, Any]], None] | None = None,
     ):
         self.base_url = base_url.rstrip("/")
         self.token = token
         self.timeout = timeout
+        self.api = api
         self._dump = dump_exchange
         self._client: httpx.AsyncClient | None = None
 
@@ -130,10 +431,11 @@ class LLMClient:
         """
         if self._dump is None:
             return
+        auth_header = "x-api-key" if self.api == "anthropic" else "authorization"
         request: dict[str, Any] = {
             "method": method,
             "url": self.base_url + path,
-            "headers": {"authorization": "***"} if self.token else {},
+            "headers": {auth_header: "***"} if self.token else {},
         }
         if payload is not None:
             request["body"] = payload
@@ -153,8 +455,12 @@ class LLMClient:
 
     async def _get_client(self) -> httpx.AsyncClient:
         if self._client is None or self._client.is_closed:
-            headers = {}
-            if self.token:
+            headers: dict[str, str] = {}
+            if self.api == "anthropic":
+                headers["anthropic-version"] = ANTHROPIC_VERSION
+                if self.token:
+                    headers["x-api-key"] = self.token
+            elif self.token:
                 headers["Authorization"] = f"Bearer {self.token}"
             self._client = httpx.AsyncClient(
                 base_url=self.base_url,
@@ -292,6 +598,10 @@ class LLMClient:
             payload["response_format"] = response_format
         if extra_body:
             payload.update(extra_body)  # shallow merge into top level
+        if self.api == "responses":
+            return await self._chat_responses(payload)
+        if self.api == "anthropic":
+            return await self._chat_anthropic(payload)
         # Branch on the *payload*, not the argument: `--extra-body
         # '{"stream": false}'` is a legitimate override (e.g. a flaky
         # proxy), and the wire format must follow it — parsing a plain
@@ -353,6 +663,408 @@ class LLMClient:
             result.usage_source = "server"
         return result
 
+    async def _error_body(self, resp: httpx.Response) -> str:
+        """Read at most the error prefix; a broken server must not be able to
+        fill memory with an unbounded error body."""
+        body_raw = b""
+        async for chunk in resp.aiter_bytes():
+            body_raw += chunk
+            if len(body_raw) >= 300:
+                break
+        return body_raw[:300].decode(errors="replace")
+
+    def _decode_json(
+        self,
+        resp: httpx.Response,
+        path: str,
+        payload: dict | None,
+        *,
+        method: str = "POST",
+    ) -> dict[str, Any]:
+        try:
+            data = resp.json()
+            if not isinstance(data, dict):
+                raise ValueError("response is not a JSON object")
+        except ValueError as e:
+            self._record_exchange(
+                path,
+                payload,
+                resp.status_code,
+                dict(resp.headers),
+                resp.text,
+                method=method,
+                note=f"invalid response: {e}",
+            )
+            raise RequestError(f"invalid {path} response: {e}") from e
+        return data
+
+    # -------------------------------------------------------------- responses
+    async def _chat_responses(self, payload: dict) -> ChatResult:
+        request = _responses_request(payload)
+        if request["stream"]:
+            return await self._chat_responses_stream(request)
+        return await self._chat_responses_plain(request)
+
+    async def _chat_responses_plain(self, request: dict) -> ChatResult:
+        t0 = time.perf_counter()
+        resp = await self._request("POST", "/responses", request)
+        data = self._decode_json(resp, "/responses", request)
+        self._record_exchange(
+            "/responses", request, resp.status_code, dict(resp.headers), resp.text, decoded=data
+        )
+        result = ChatResult(usage_source="none")
+        result.e2e_ms = (time.perf_counter() - t0) * 1000
+        _merge_responses_usage(result, data.get("usage"))
+        _parse_responses_output(result, data.get("output") or [])
+        result.finish_reason = data.get("status")
+        return result
+
+    async def _chat_responses_stream(self, request: dict) -> ChatResult:
+        result = ChatResult(streamed=True)
+        first_token_t: float | None = None
+        last_chunk_t: float | None = None
+        t0 = time.perf_counter()
+        http = await self._get_client()
+        raw_lines: list[str] = []
+        frames: list[Any] = []
+        status = 200
+        resp_headers: dict[str, str] = {}
+        saw_done = False
+        malformed = False
+        stream_error: str | None = None
+        try:
+            async with (
+                asyncio.timeout(self.timeout),
+                http.stream("POST", "/responses", json=request) as resp,
+            ):
+                status = resp.status_code
+                resp_headers = dict(resp.headers)
+                if resp.status_code >= 400:
+                    body = await self._error_body(resp)
+                    self._record_exchange("/responses", request, status, resp_headers, body)
+                    raise RequestError(f"HTTP {resp.status_code}: {body}", status=resp.status_code)
+                async for line in resp.aiter_lines():
+                    if self._dump is not None:
+                        raw_lines.append(line)
+                    line = line.strip()
+                    if not line.startswith("data:"):
+                        continue
+                    data_str = line[5:].strip()
+                    if not data_str:
+                        continue
+                    if data_str == "[DONE]":  # tolerated; not part of the API
+                        saw_done = True
+                        break
+                    now = time.perf_counter()
+                    try:
+                        event = json.loads(data_str)
+                    except json.JSONDecodeError:
+                        malformed = True
+                        if self._dump is not None:
+                            frames.append(data_str)
+                        continue
+                    if not isinstance(event, dict):
+                        malformed = True
+                        if self._dump is not None:
+                            frames.append(event)
+                        continue
+                    if self._dump is not None:
+                        frames.append(event)
+                    kind = event.get("type")
+                    if kind == "response.output_item.added":
+                        item = event.get("item") or {}
+                        if item.get("type") == "reasoning":
+                            result.reasoning_channel = True
+                        if first_token_t is None:
+                            first_token_t = now
+                    elif kind in ("response.output_text.delta", "response.refusal.delta"):
+                        result.content += event.get("delta") or ""
+                        if first_token_t is None:
+                            first_token_t = now
+                    elif kind in (
+                        "response.reasoning_summary_text.delta",
+                        "response.reasoning_text.delta",
+                    ):
+                        result.reasoning_content += event.get("delta") or ""
+                        result.reasoning_channel = True
+                        if first_token_t is None:
+                            first_token_t = now
+                    elif kind == "response.function_call_arguments.delta":
+                        if first_token_t is None:
+                            first_token_t = now
+                    elif kind == "response.output_item.done":
+                        item = event.get("item") or {}
+                        if item.get("type") == "function_call":
+                            result.tool_calls.append(
+                                ToolCall(
+                                    id=item.get("call_id") or item.get("id"),
+                                    name=item.get("name") or "",
+                                    arguments=_responses_arguments(item.get("arguments")),
+                                )
+                            )
+                    elif kind in (
+                        "response.completed",
+                        "response.incomplete",
+                        "response.failed",
+                    ):
+                        saw_done = True
+                        response = event.get("response") or {}
+                        _merge_responses_usage(result, response.get("usage"))
+                        if response.get("status"):
+                            result.finish_reason = response["status"]
+                        if kind == "response.failed":
+                            err = response.get("error") or {}
+                            stream_error = err.get("message") or "responses stream failed"
+                        # The completed response carries the full output. Fill
+                        # any gap a stream that only sent item/done events left,
+                        # without duplicating text that already arrived as deltas.
+                        fallback = ChatResult()
+                        _parse_responses_output(fallback, response.get("output") or [])
+                        if not result.content:
+                            result.content = fallback.content
+                        if not result.reasoning_content:
+                            result.reasoning_content = fallback.reasoning_content
+                        if not result.tool_calls:
+                            result.tool_calls = fallback.tool_calls
+                        result.reasoning_channel = (
+                            result.reasoning_channel or fallback.reasoning_channel
+                        )
+                    elif kind == "error":
+                        err = event.get("error") or {}
+                        stream_error = err.get("message") or "responses stream error"
+                        break
+                    last_chunk_t = now
+            self._record_exchange(
+                "/responses", request, status, resp_headers, "\n".join(raw_lines), decoded=frames
+            )
+            if malformed:
+                raise RequestError("malformed SSE data frame")
+            if stream_error is not None:
+                raise RequestError(stream_error)
+            if not saw_done:
+                raise RequestError("stream ended without response.completed")
+        except (httpx.TimeoutException, TimeoutError) as e:
+            self._record_exchange(
+                "/responses",
+                request,
+                status,
+                resp_headers,
+                "\n".join(raw_lines),
+                decoded=frames,
+                note=f"timeout after {self.timeout}s",
+            )
+            raise RequestError(f"timeout after {self.timeout}s") from e
+        except httpx.HTTPError as e:
+            self._record_exchange(
+                "/responses",
+                request,
+                status,
+                resp_headers,
+                "\n".join(raw_lines),
+                decoded=frames,
+                note=f"{type(e).__name__}: {e}",
+            )
+            raise RequestError(f"{type(e).__name__}: {e}") from e
+
+        end_t = last_chunk_t if last_chunk_t is not None else time.perf_counter()
+        result.ttft_ms = (first_token_t - t0) * 1000 if first_token_t is not None else None
+        result.e2e_ms = (end_t - t0) * 1000
+        return result
+
+    # ------------------------------------------------------------- anthropic
+    async def _chat_anthropic(self, payload: dict) -> ChatResult:
+        request = _anthropic_request(payload)
+        if request["stream"]:
+            return await self._chat_anthropic_stream(request)
+        return await self._chat_anthropic_plain(request)
+
+    async def _chat_anthropic_plain(self, request: dict) -> ChatResult:
+        t0 = time.perf_counter()
+        resp = await self._request("POST", "/messages", request)
+        data = self._decode_json(resp, "/messages", request)
+        self._record_exchange(
+            "/messages", request, resp.status_code, dict(resp.headers), resp.text, decoded=data
+        )
+        result = ChatResult(usage_source="none")
+        result.e2e_ms = (time.perf_counter() - t0) * 1000
+        _merge_usage(result, data.get("usage"))
+        for block in data.get("content") or []:
+            if not isinstance(block, dict):
+                continue
+            kind = block.get("type")
+            if kind == "text":
+                result.content += block.get("text") or ""
+            elif kind == "thinking":
+                result.reasoning_content += block.get("thinking") or ""
+                result.reasoning_channel = True
+            elif kind == "tool_use":
+                args = block.get("input")
+                result.tool_calls.append(
+                    ToolCall(
+                        id=block.get("id"),
+                        name=block.get("name") or "",
+                        arguments=json.dumps(args if isinstance(args, dict) else {}),
+                    )
+                )
+        result.finish_reason = data.get("stop_reason")
+        return result
+
+    async def _chat_anthropic_stream(self, request: dict) -> ChatResult:
+        result = ChatResult(streamed=True)
+        first_token_t: float | None = None
+        last_chunk_t: float | None = None
+        t0 = time.perf_counter()
+        http = await self._get_client()
+        raw_lines: list[str] = []
+        frames: list[Any] = []
+        status = 200
+        resp_headers: dict[str, str] = {}
+        saw_stop = False
+        malformed = False
+        stream_error: str | None = None
+        blocks: dict[int, dict[str, Any]] = {}
+        try:
+            async with (
+                asyncio.timeout(self.timeout),
+                http.stream("POST", "/messages", json=request) as resp,
+            ):
+                status = resp.status_code
+                resp_headers = dict(resp.headers)
+                if resp.status_code >= 400:
+                    body = await self._error_body(resp)
+                    self._record_exchange("/messages", request, status, resp_headers, body)
+                    raise RequestError(f"HTTP {resp.status_code}: {body}", status=resp.status_code)
+                async for line in resp.aiter_lines():
+                    if self._dump is not None:
+                        raw_lines.append(line)
+                    line = line.strip()
+                    if not line.startswith("data:"):
+                        continue
+                    data_str = line[5:].strip()
+                    if not data_str:
+                        continue
+                    now = time.perf_counter()
+                    try:
+                        event = json.loads(data_str)
+                    except json.JSONDecodeError:
+                        malformed = True
+                        if self._dump is not None:
+                            frames.append(data_str)
+                        continue
+                    if not isinstance(event, dict):
+                        malformed = True
+                        if self._dump is not None:
+                            frames.append(event)
+                        continue
+                    if self._dump is not None:
+                        frames.append(event)
+                    kind = event.get("type")
+                    if kind == "message_start":
+                        message = event.get("message") or {}
+                        _merge_usage(result, message.get("usage"))
+                    elif kind == "content_block_start":
+                        index = event.get("index", 0)
+                        block = event.get("content_block") or {}
+                        btype = block.get("type")
+                        state: dict[str, Any] = {"type": btype}
+                        if btype == "tool_use":
+                            state["id"] = block.get("id")
+                            state["name"] = block.get("name") or ""
+                            state["args"] = ""
+                        blocks[index] = state
+                        if btype in ("thinking", "redacted_thinking"):
+                            result.reasoning_channel = True
+                        if first_token_t is None:
+                            first_token_t = now
+                    elif kind == "content_block_delta":
+                        index = event.get("index", 0)
+                        delta = event.get("delta") or {}
+                        dtype = delta.get("type")
+                        state = blocks.setdefault(index, {"type": "text"})
+                        if dtype == "text_delta":
+                            text = delta.get("text") or ""
+                            state["text"] = state.get("text", "") + text
+                            result.content += text
+                        elif dtype == "thinking_delta":
+                            text = delta.get("thinking") or ""
+                            state["thinking"] = state.get("thinking", "") + text
+                            result.reasoning_content += text
+                            result.reasoning_channel = True
+                        elif dtype == "signature_delta":
+                            state["signature"] = delta.get("signature")
+                        elif dtype == "input_json_delta":
+                            partial = delta.get("partial_json") or ""
+                            state["args"] = state.get("args", "") + partial
+                        if first_token_t is None:
+                            first_token_t = now
+                    elif kind == "content_block_stop":
+                        index = event.get("index", 0)
+                        stopped = blocks.get(index)
+                        if stopped and stopped.get("type") == "tool_use":
+                            raw_args = stopped.get("args") or "{}"
+                            try:
+                                args = json.loads(raw_args)
+                            except json.JSONDecodeError:
+                                args = {}
+                            if not isinstance(args, dict):
+                                args = {}
+                            result.tool_calls.append(
+                                ToolCall(
+                                    id=stopped.get("id"),
+                                    name=stopped.get("name") or "",
+                                    arguments=json.dumps(args),
+                                )
+                            )
+                    elif kind == "message_delta":
+                        delta = event.get("delta") or {}
+                        if delta.get("stop_reason"):
+                            result.finish_reason = delta["stop_reason"]
+                            saw_stop = True
+                        _merge_usage(result, event.get("usage"))
+                    elif kind == "message_stop":
+                        saw_stop = True
+                    elif kind == "error":
+                        err = event.get("error") or {}
+                        stream_error = err.get("message") or "anthropic stream error"
+                        break
+                    last_chunk_t = now
+            self._record_exchange(
+                "/messages", request, status, resp_headers, "\n".join(raw_lines), decoded=frames
+            )
+            if malformed:
+                raise RequestError("malformed SSE data frame")
+            if stream_error is not None:
+                raise RequestError(stream_error)
+            if not saw_stop:
+                raise RequestError("stream ended without message_stop")
+        except (httpx.TimeoutException, TimeoutError) as e:
+            self._record_exchange(
+                "/messages",
+                request,
+                status,
+                resp_headers,
+                "\n".join(raw_lines),
+                decoded=frames,
+                note=f"timeout after {self.timeout}s",
+            )
+            raise RequestError(f"timeout after {self.timeout}s") from e
+        except httpx.HTTPError as e:
+            self._record_exchange(
+                "/messages",
+                request,
+                status,
+                resp_headers,
+                "\n".join(raw_lines),
+                decoded=frames,
+                note=f"{type(e).__name__}: {e}",
+            )
+            raise RequestError(f"{type(e).__name__}: {e}") from e
+
+        end_t = last_chunk_t if last_chunk_t is not None else time.perf_counter()
+        result.ttft_ms = (first_token_t - t0) * 1000 if first_token_t is not None else None
+        result.e2e_ms = (end_t - t0) * 1000
+        return result
+
     async def _chat_stream(self, payload: dict) -> ChatResult:
         result = ChatResult(streamed=True)
         first_token_t: float | None = None
@@ -377,14 +1089,7 @@ class LLMClient:
                 status = resp.status_code
                 resp_headers = dict(resp.headers)
                 if resp.status_code >= 400:
-                    # Read only the error prefix: a broken server must not
-                    # fill memory with an unbounded error body.
-                    body_raw = b""
-                    async for chunk in resp.aiter_bytes():
-                        body_raw += chunk
-                        if len(body_raw) >= 300:
-                            break
-                    body = body_raw[:300].decode(errors="replace")
+                    body = await self._error_body(resp)
                     self._record_exchange("/chat/completions", payload, status, resp_headers, body)
                     raise RequestError(f"HTTP {resp.status_code}: {body}", status=resp.status_code)
                 async for line in resp.aiter_lines():

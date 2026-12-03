@@ -22,8 +22,8 @@ actually wired and the conventions to keep.
 ## Config — one file
 
 Config is **one file**: `providers.yaml` (gitignored) holds named endpoints +
-auth only (`providers:` list of `name` / `base_url` / `token`). There is
-no `config.yaml` — what to ping is given entirely on the command line.
+auth only (`providers:` list of `name` / `api` / `base_url` / `token`). There
+is no `config.yaml` — what to ping is given entirely on the command line.
 
 - A **target** = `--model MODEL` against the run's one provider, plus the
   scenario to run (`--scenario NAME`, default `pingpong`), optional
@@ -53,7 +53,24 @@ no `config.yaml` — what to ping is given entirely on the command line.
   `$LLMPING_TOKEN` (`src/llmping/config.py`, env resolution in
   `ProviderEntry._env_fallback`). Explicit YAML always wins over env
   — including an explicit empty `token: ""` ("no auth", header omitted).
-- Models are **chat-only** — there is no `type:` field.
+- `api` selects the **wire protocol**, not the model: `openai` (the default:
+  `POST /chat/completions`, `Authorization: Bearer`), `anthropic` (the
+  Messages API: `POST /messages`, `x-api-key` + `anthropic-version:
+  2023-06-01`), or `responses` (OpenAI Responses: `POST /responses`,
+  `Authorization: Bearer`, `input` items, `store: false` by default).
+  Aliases (`chat`, `claude`, `resp`, `openai-responses`, …) are normalised
+  to those canonical names. `--api ...` overrides the provider's setting for
+  one run (and for `--list-models`); it never changes the endpoint or the
+  token. The internal conversation stays OpenAI-chat-shaped (assistant
+  `tool_calls`, `role: "tool"` results); the client translates it to
+  Anthropic `tool_use` / `tool_result` blocks or Responses
+  `function_call` / `function_call_output` items and back, so all scenarios
+  — including the tool pipelines — work on all three. `--list-models` uses
+  `/models` on all three. Anthropic thinking blocks and Responses reasoning
+  items feed `chars`/TTFT but are **not** passed back on tool continuations,
+  so extended thinking/reasoning + tools is not supported yet.
+- Models are **generation-only** — there is no model `type:` field; `api`
+  selects the protocol.
 - Unknown keys are rejected everywhere except `extra_body` (typo
   protection) → exit 2.
 - **`--scenario <name>`** (optional, names the run's scenario)
@@ -78,8 +95,8 @@ no `config.yaml` — what to ping is given entirely on the command line.
   `run_ping` always resolves `Target.scenario` (default `pingpong`) and runs
   `_run_scenario` — tool-less scenarios take the single-turn path there.
 - **Never `.env`, never a token on the command line** — the token lives in
-  `providers.yaml` or `LLMPING_TOKEN*` only; empty token ⇒ `Authorization`
-  header omitted (Ollama/llama.cpp).
+  `providers.yaml` or `LLMPING_TOKEN*` only; empty token ⇒ the auth header
+  is omitted (`Authorization` for OpenAI, `x-api-key` for Anthropic).
 
 ## Behavior you'd otherwise get wrong
 
@@ -96,9 +113,11 @@ no `config.yaml` — what to ping is given entirely on the command line.
   `--dump-traffic`) are ignored with a stderr warning. A failed
   request (timeout/connect/HTTP) prints the error and exits 1, like a lost ping.
   The mock server advertises `MockOpenAIServer.DEFAULT_MODELS`
-  (`gpt-oss-120b`, `mistral-small-4-119b`) on `GET /v1/models` — and a
-  **bare `--scenario`** lists scenario names (see the scenario bullet
-  above for its contract).
+  (`gpt-oss-120b`, `mistral-small-4-119b`) on `GET /v1/models` and serves
+  all three dialects (`POST /v1/chat/completions`, Anthropic
+  `POST /v1/messages`, OpenAI `POST /v1/responses`) — and a **bare
+  `--scenario`** lists scenario names (see the scenario bullet above for its
+  contract).
 - Client never retries (httpx never retries by default, explicit in code
   because a retry would corrupt latency stats); errors surface as
   `RequestError` with a `status`. `--timeout` is a **total deadline per
@@ -136,8 +155,8 @@ no `config.yaml` — what to ping is given entirely on the command line.
 - `--format json` prints only the report JSON on stdout; status/warnings go
   to stderr. The report carries `provider`, `model`, `scenario`, `stats`
   (flat, not keyed by model — one model per run),
-  `duration_s`, `timestamp` (run start, ISO-8601 UTC) and `base_url` —
-  there is **no `command` field**. **Nothing is written to disk**: the
+  `duration_s`, `timestamp` (run start, ISO-8601 UTC), `api` and
+  `base_url` — there is **no `command` field**. **Nothing is written to disk**: the
   report is stdout-only under `--format json`. The **table** summary is a labeled
   block — `--- ping statistics ---` header, then `provider:`, `model:`,
   `scenario:`, `target: <base_url>` lines, then the sent/received/loss
@@ -151,8 +170,8 @@ no `config.yaml` — what to ping is given entirely on the command line.
 - **No subcommand** — the CLI is one command (typer callback with
   `invoke_without_command`): `llmping --providers X --dump-traffic --provider
   p --model m` — every flag is an option on that one command; there is no
-  `ping --providers X` form. Short forms: `-p` provider, `-m` model,
-  `-s` scenario (bare `-s`, like bare `--scenario`, lists the names),
+  `ping --providers X` form. Short forms: `-p` provider, `-a` api,
+  `-m` model, `-s` scenario (bare `-s`, like bare `--scenario`, lists the names),
   `-c` count, `-i` interval, `-t` timeout, `-d` dump-traffic, `-f` format,
   `-l` list-models, `-V` version, `-h` help
   (`context_settings={"help_option_names": ["-h", "--help"]}`).

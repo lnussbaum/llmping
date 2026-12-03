@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 
 import httpx
 import pytest
@@ -25,10 +26,14 @@ class _CannedStream(httpx.AsyncByteStream):
 
 
 def _stream_client(
-    *chunks: bytes, status: int = 200, delay: float = 0.0, timeout: float = 60.0
+    *chunks: bytes,
+    status: int = 200,
+    delay: float = 0.0,
+    timeout: float = 60.0,
+    api: str = "openai",
 ) -> LLMClient:
     """Client wired to a canned SSE body — lets a test cut the stream short."""
-    client = LLMClient("http://stub/v1", timeout=timeout)
+    client = LLMClient("http://stub/v1", timeout=timeout, api=api)
     client._client = httpx.AsyncClient(
         base_url="http://stub/v1",
         transport=httpx.MockTransport(
@@ -347,6 +352,336 @@ async def test_reasoning_passthrough_required_on_thinking_mode_server(
             )
         assert exc_info.value.status == 400
         assert "reasoning_content" in str(exc_info.value)
+
+
+async def test_anthropic_chat_stream(mock_server):
+    async with LLMClient(mock_server.base_url, "tok", api="anthropic") as c:
+        res = await c.chat(
+            "m",
+            [{"role": "user", "content": "Reply with the single word: pong."}],
+            stream=True,
+            max_tokens=8,
+        )
+    assert res.content == "pong"
+    assert res.streamed
+    assert res.ttft_ms is not None
+    assert res.usage is not None
+    assert res.usage.prompt_tokens is not None
+    assert res.usage.completion_tokens is not None
+
+
+async def test_anthropic_chat_non_stream(mock_server):
+    async with LLMClient(mock_server.base_url, "tok", api="anthropic") as c:
+        res = await c.chat(
+            "m",
+            [{"role": "user", "content": "Reply with the single word: pong."}],
+            max_tokens=8,
+        )
+    assert res.content == "pong"
+    assert not res.streamed
+    assert res.usage_source == "server"
+    assert res.finish_reason == "end_turn"
+
+
+async def test_anthropic_tool_calls(mock_server):
+    async with LLMClient(mock_server.base_url, "tok", api="anthropic") as c:
+        res = await c.chat(
+            "m",
+            [{"role": "user", "content": "Read both files for me."}],
+            stream=True,
+            tools=[READ_FILE_TOOL.schema()],
+            tool_choice="auto",
+            max_tokens=64,
+        )
+    assert [tc.name for tc in res.tool_calls] == ["read_file", "read_file"]
+    assert "src/fib.py" in res.tool_calls[0].arguments
+
+
+async def test_anthropic_non_stream_tool_calls(mock_server):
+    async with LLMClient(mock_server.base_url, "tok", api="anthropic") as c:
+        res = await c.chat(
+            "m",
+            [{"role": "user", "content": "Read both files for me."}],
+            tools=[READ_FILE_TOOL.schema()],
+            tool_choice="auto",
+            max_tokens=64,
+        )
+    assert [tc.name for tc in res.tool_calls] == ["read_file", "read_file"]
+    assert json.loads(res.tool_calls[0].arguments)["path"] == "src/fib.py"
+
+
+async def test_anthropic_stream_without_message_stop_is_a_loss():
+    # Anthropic has no [DONE]; message_stop is the completion marker.
+    chunk = (
+        b'data: {"type":"content_block_start","index":0,'
+        b'"content_block":{"type":"text","text":""}}\n\n'
+        b'data: {"type":"content_block_delta","index":0,'
+        b'"delta":{"type":"text_delta","text":"pong"}}\n\n'
+    )
+    async with _stream_client(chunk, api="anthropic") as c:
+        with pytest.raises(RequestError, match="message_stop"):
+            await c.chat("m", [{"role": "user", "content": "hi"}], stream=True)
+
+
+async def test_anthropic_models_list(mock_server):
+    async with LLMClient(mock_server.base_url, "tok", api="anthropic") as c:
+        names = await c.models()
+    assert names == MockOpenAIServer.DEFAULT_MODELS
+
+
+async def test_anthropic_wire_shape():
+    seen: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["url"] = str(request.url)
+        seen["body"] = json.loads(request.content)
+        return httpx.Response(
+            200,
+            json={
+                "content": [{"type": "text", "text": "pong"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 2, "output_tokens": 1},
+            },
+        )
+
+    client = LLMClient("http://stub/v1", "tok", api="anthropic")
+    client._client = httpx.AsyncClient(
+        base_url="http://stub/v1", transport=httpx.MockTransport(handler)
+    )
+    async with client:
+        res = await client.chat("m", [{"role": "user", "content": "hi"}], max_tokens=8)
+    assert res.content == "pong"
+    assert res.usage is not None and res.usage.prompt_tokens == 2
+    assert seen["url"] == "http://stub/v1/messages"
+    assert seen["body"]["max_tokens"] == 8
+    assert seen["body"]["messages"] == [{"role": "user", "content": "hi"}]
+
+
+async def test_anthropic_headers():
+    client = LLMClient("http://stub/v1", "tok", api="anthropic")
+    http = await client._get_client()
+    assert http.headers["x-api-key"] == "tok"
+    assert http.headers["anthropic-version"] == "2023-06-01"
+    await client.close()
+
+
+async def test_anthropic_tool_continuation_shape():
+    # The internal history is OpenAI-shaped; on the wire it must become
+    # tool_use blocks plus one user message of tool_result blocks.
+    seen: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["body"] = json.loads(request.content)
+        return httpx.Response(
+            200,
+            json={"content": [{"type": "text", "text": "ok"}], "stop_reason": "end_turn"},
+        )
+
+    client = LLMClient("http://stub/v1", "tok", api="anthropic")
+    client._client = httpx.AsyncClient(
+        base_url="http://stub/v1", transport=httpx.MockTransport(handler)
+    )
+    async with client:
+        await client.chat(
+            "m",
+            [
+                {"role": "user", "content": "read it"},
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {"name": "read_file", "arguments": '{"path":"a"}'},
+                        }
+                    ],
+                },
+                {"role": "tool", "tool_call_id": "call_1", "content": "file body"},
+            ],
+            max_tokens=8,
+        )
+    messages = seen["body"]["messages"]
+    assert messages[1] == {
+        "role": "assistant",
+        "content": [
+            {"type": "tool_use", "id": "call_1", "name": "read_file", "input": {"path": "a"}}
+        ],
+    }
+    assert messages[2] == {
+        "role": "user",
+        "content": [{"type": "tool_result", "tool_use_id": "call_1", "content": "file body"}],
+    }
+
+
+async def test_responses_chat_stream(mock_server):
+    async with LLMClient(mock_server.base_url, "tok", api="responses") as c:
+        res = await c.chat(
+            "m",
+            [{"role": "user", "content": "Reply with the single word: pong."}],
+            stream=True,
+            max_tokens=8,
+        )
+    assert res.content == "pong"
+    assert res.streamed
+    assert res.ttft_ms is not None
+    assert res.usage is not None
+    assert res.usage.prompt_tokens is not None
+    assert res.usage.completion_tokens is not None
+
+
+async def test_responses_chat_non_stream(mock_server):
+    async with LLMClient(mock_server.base_url, "tok", api="responses") as c:
+        res = await c.chat(
+            "m",
+            [{"role": "user", "content": "Reply with the single word: pong."}],
+            max_tokens=8,
+        )
+    assert res.content == "pong"
+    assert not res.streamed
+    assert res.usage_source == "server"
+    assert res.finish_reason == "completed"
+
+
+async def test_responses_tool_calls(mock_server):
+    async with LLMClient(mock_server.base_url, "tok", api="responses") as c:
+        res = await c.chat(
+            "m",
+            [{"role": "user", "content": "Read both files for me."}],
+            stream=True,
+            tools=[READ_FILE_TOOL.schema()],
+            tool_choice="auto",
+            max_tokens=64,
+        )
+    assert [tc.name for tc in res.tool_calls] == ["read_file", "read_file"]
+    assert "src/fib.py" in res.tool_calls[0].arguments
+
+
+async def test_responses_non_stream_tool_calls(mock_server):
+    async with LLMClient(mock_server.base_url, "tok", api="responses") as c:
+        res = await c.chat(
+            "m",
+            [{"role": "user", "content": "Read both files for me."}],
+            tools=[READ_FILE_TOOL.schema()],
+            tool_choice="auto",
+            max_tokens=64,
+        )
+    assert [tc.name for tc in res.tool_calls] == ["read_file", "read_file"]
+    assert json.loads(res.tool_calls[0].arguments)["path"] == "src/fib.py"
+
+
+async def test_responses_stream_without_completed_is_a_loss():
+    chunk = (
+        b'data: {"type":"response.output_text.delta","item_id":"m",'
+        b'"output_index":0,"delta":"pong"}\n\n'
+    )
+    async with _stream_client(chunk, api="responses") as c:
+        with pytest.raises(RequestError, match="response.completed"):
+            await c.chat("m", [{"role": "user", "content": "hi"}], stream=True)
+
+
+async def test_responses_wire_shape():
+    seen: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["url"] = str(request.url)
+        seen["body"] = json.loads(request.content)
+        return httpx.Response(
+            200,
+            json={
+                "object": "response",
+                "status": "completed",
+                "output": [
+                    {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "pong"}],
+                    }
+                ],
+                "usage": {
+                    "input_tokens": 2,
+                    "output_tokens": 1,
+                    "input_tokens_details": {"cached_tokens": 1},
+                },
+            },
+        )
+
+    client = LLMClient("http://stub/v1", "tok", api="responses")
+    client._client = httpx.AsyncClient(
+        base_url="http://stub/v1", transport=httpx.MockTransport(handler)
+    )
+    async with client:
+        res = await client.chat(
+            "m",
+            [{"role": "system", "content": "sys"}, {"role": "user", "content": "hi"}],
+            max_tokens=8,
+        )
+    assert res.content == "pong"
+    assert res.usage is not None and res.usage.cached_tokens == 1
+    assert seen["url"] == "http://stub/v1/responses"
+    assert seen["body"]["instructions"] == "sys"
+    assert seen["body"]["input"] == [{"role": "user", "content": "hi"}]
+    assert seen["body"]["max_output_tokens"] == 8
+    assert seen["body"]["store"] is False
+
+
+async def test_responses_tool_continuation_shape():
+    seen: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["body"] = json.loads(request.content)
+        return httpx.Response(
+            200,
+            json={
+                "object": "response",
+                "status": "completed",
+                "output": [
+                    {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "ok"}],
+                    }
+                ],
+                "usage": {"input_tokens": 1, "output_tokens": 1},
+            },
+        )
+
+    client = LLMClient("http://stub/v1", "tok", api="responses")
+    client._client = httpx.AsyncClient(
+        base_url="http://stub/v1", transport=httpx.MockTransport(handler)
+    )
+    async with client:
+        await client.chat(
+            "m",
+            [
+                {"role": "user", "content": "read it"},
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {"name": "read_file", "arguments": '{"path":"a"}'},
+                        }
+                    ],
+                },
+                {"role": "tool", "tool_call_id": "call_1", "content": "file body"},
+            ],
+            max_tokens=8,
+        )
+    items = seen["body"]["input"]
+    assert items[1] == {
+        "type": "function_call",
+        "call_id": "call_1",
+        "name": "read_file",
+        "arguments": '{"path":"a"}',
+    }
+    assert items[2] == {
+        "type": "function_call_output",
+        "call_id": "call_1",
+        "output": "file body",
+    }
 
 
 async def test_models_list(mock_server):

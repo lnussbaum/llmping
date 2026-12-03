@@ -51,6 +51,46 @@ def test_providers_valid(tmp_path):
     assert pc.providers[1].token == ""  # default
 
 
+def test_providers_api_default_and_anthropic(tmp_path):
+    text = """providers:
+  - name: openai
+    base_url: https://api.example.fr/v1
+  - name: claude
+    api: anthropic
+    base_url: https://api.anthropic.com/v1
+    token: sk-ant
+"""
+    pc = load_providers(_write(tmp_path, text))
+    assert pc.providers[0].api == "openai"
+    assert pc.providers[1].api == "anthropic"
+
+
+def test_providers_api_aliases(tmp_path):
+    text = """providers:
+  - name: chat
+    api: chat
+    base_url: https://example.fr/v1
+  - name: claude
+    api: claude
+    base_url: https://example.fr/v1
+  - name: resp
+    api: openai_responses
+    base_url: https://example.fr/v1
+"""
+    pc = load_providers(_write(tmp_path, text))
+    assert [p.api for p in pc.providers] == ["openai", "anthropic", "responses"]
+
+
+def test_providers_unknown_api_rejected(tmp_path):
+    text = """providers:
+  - name: x
+    api: gemini
+    base_url: https://example.fr/v1
+"""
+    with pytest.raises(ConfigError, match="api"):
+        load_providers(_write(tmp_path, text))
+
+
 def test_providers_by_name(tmp_path):
     pc = load_providers(_write(tmp_path, PROV))
     assert pc.by_name("local").base_url == "http://localhost:8000/v1"
