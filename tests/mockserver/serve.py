@@ -1,7 +1,8 @@
 """Run the mock LLM server with uvicorn (CI loopback target).
 
-It serves both dialects from the same base URL: OpenAI-compatible
-`POST /v1/chat/completions` and Anthropic `POST /v1/messages`.
+It serves all three dialects from the same base URL: OpenAI-compatible
+`POST /v1/chat/completions`, Anthropic `POST /v1/messages`, and OpenAI
+Responses `POST /v1/responses`.
 
     python -m tests.mockserver.serve --port 8321
 

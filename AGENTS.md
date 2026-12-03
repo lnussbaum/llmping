@@ -1,7 +1,8 @@
 # AGENTS.md
 
-Operating notes for working on llmping (a `ping` CLI for OpenAI-compatible
-LLM servers). `README.md` covers usage; this file covers how the code is
+Operating notes for working on llmping (a `ping` CLI for OpenAI-compatible,
+Anthropic Messages, and OpenAI Responses LLM servers). `README.md` covers
+usage; this file covers how the code is
 actually wired and the conventions to keep.
 
 ## Layout (the non-obvious parts)

@@ -1,8 +1,9 @@
 # llmping
 
-`ping` for OpenAI-compatible LLM servers (vLLM, SGLang, TGI, llama.cpp,
-Ollama, gateways): repeated minimal probes with ping-style live output,
-loss %, latency stats, and exit codes that monitoring can act on.
+`ping` for OpenAI-compatible, Anthropic Messages, and OpenAI Responses LLM
+servers (vLLM, SGLang, TGI, llama.cpp, Ollama, Anthropic, OpenAI, gateways):
+repeated minimal probes with ping-style live output, loss %, latency stats,
+and exit codes that monitoring can act on.
 
 ![llmping run against the repo's mock server: live per-round lines, then the statistics summary](doc/screenshot1.png)
 
