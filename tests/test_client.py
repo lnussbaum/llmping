@@ -2,11 +2,37 @@
 
 from __future__ import annotations
 
+import httpx
 import pytest
 
 from llmping.client import LLMClient, RequestError
 from llmping.scenario import READ_FILE_TOOL
 from tests.mockserver import MockOpenAIServer
+
+
+class _CannedStream(httpx.AsyncByteStream):
+    def __init__(self, *chunks: bytes):
+        self._chunks = chunks
+
+    async def __aiter__(self):
+        for chunk in self._chunks:
+            yield chunk
+
+
+def _stream_client(*chunks: bytes) -> LLMClient:
+    """Client wired to a canned SSE body — lets a test cut the stream short."""
+    client = LLMClient("http://stub/v1")
+    client._client = httpx.AsyncClient(
+        base_url="http://stub/v1",
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(
+                200,
+                stream=_CannedStream(*chunks),
+                headers={"content-type": "text/event-stream"},
+            )
+        ),
+    )
+    return client
 
 
 async def test_chat_non_stream(mock_server):
@@ -118,6 +144,31 @@ async def test_chat_stream_empty_responder(mock_server_empty):
     assert res.ttft_ms is None  # no first content/reasoning/tool delta arrived
     # the mock honours include_usage, so tokens come from the usage block
     assert res.output_tokens is not None
+
+
+async def test_stream_without_completion_marker_is_a_loss():
+    # A proxy that closes after the first chunk must not look healthy: no
+    # [DONE] and no finish_reason means the reply is truncated.
+    chunk = b'data: {"choices":[{"delta":{"content":"pong"},"finish_reason":null}]}\n\n'
+    async with _stream_client(chunk) as c:
+        with pytest.raises(RequestError, match="without"):
+            await c.chat("m", [{"role": "user", "content": "hi"}], stream=True)
+
+
+async def test_stream_malformed_frame_is_a_loss():
+    async with _stream_client(b"data: not json\n\n", b"data: [DONE]\n\n") as c:
+        with pytest.raises(RequestError, match="malformed"):
+            await c.chat("m", [{"role": "user", "content": "hi"}], stream=True)
+
+
+async def test_stream_finish_reason_without_done_is_accepted():
+    # [DONE] is optional when a finish_reason arrived — requiring it
+    # unconditionally would break working servers.
+    chunk = b'data: {"choices":[{"delta":{"content":"pong"},"finish_reason":"stop"}]}\n\n'
+    async with _stream_client(chunk) as c:
+        res = await c.chat("m", [{"role": "user", "content": "hi"}], stream=True)
+    assert res.content == "pong"
+    assert res.finish_reason == "stop"
 
 
 async def test_output_tokens_none_without_usage(mock_server, monkeypatch):

@@ -326,6 +326,11 @@ class LLMClient:
         frames: list[Any] = []
         status = 200
         resp_headers: dict[str, str] = {}
+        # A reply is complete only with [DONE] or a finish_reason; EOF with
+        # neither is a truncated stream (a healthy-looking ghost reply).
+        saw_done = False
+        saw_finish = False
+        malformed = False
         try:
             async with http.stream("POST", "/chat/completions", json=payload) as resp:
                 status = resp.status_code
@@ -343,6 +348,7 @@ class LLMClient:
                     if not data_str:
                         continue
                     if data_str == "[DONE]":
+                        saw_done = True
                         frames.append("[DONE]")
                         break
                     now = time.perf_counter()
@@ -350,6 +356,11 @@ class LLMClient:
                         chunk = json.loads(data_str)
                     except json.JSONDecodeError:
                         frames.append(data_str)  # unparseable frame kept verbatim
+                        malformed = True
+                        continue
+                    if not isinstance(chunk, dict):
+                        frames.append(chunk)
+                        malformed = True
                         continue
                     frames.append(chunk)
                     last_chunk_t = now
@@ -362,6 +373,7 @@ class LLMClient:
                         delta = choice.get("delta") or {}
                         if choice.get("finish_reason"):
                             result.finish_reason = choice["finish_reason"]
+                            saw_finish = True
                         content = delta.get("content")
                         if content:
                             result.content += content
@@ -395,6 +407,11 @@ class LLMClient:
                 "\n".join(raw_lines),
                 decoded=frames,
             )
+            # Recorded first so --dump-traffic still has the broken exchange.
+            if malformed:
+                raise RequestError("malformed SSE data frame")
+            if not saw_done and not saw_finish:
+                raise RequestError("stream ended without [DONE] or finish_reason")
         except httpx.TimeoutException as e:
             self._record_exchange(
                 "/chat/completions",
