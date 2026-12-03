@@ -6,6 +6,7 @@ model listing).
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from collections.abc import Callable
@@ -16,7 +17,7 @@ import httpx
 
 from llmping.rundir import redact_headers
 
-DEFAULT_TIMEOUT = 30.0
+DEFAULT_TIMEOUT = 60.0
 
 
 class RequestError(Exception):
@@ -174,11 +175,14 @@ class LLMClient:
         (no retries, like the stream path). Failures are recorded."""
         http = await self._get_client()
         try:
-            if method == "GET":
-                resp = await http.get(path)
-            else:
-                resp = await http.post(path, json=payload)
-        except httpx.TimeoutException as e:
+            # --timeout is the whole request, not a per-read inactivity gap:
+            # a trickle would otherwise keep the request alive forever.
+            async with asyncio.timeout(self.timeout):
+                if method == "GET":
+                    resp = await http.get(path)
+                else:
+                    resp = await http.post(path, json=payload)
+        except (httpx.TimeoutException, TimeoutError) as e:
             self._record_exchange(
                 path,
                 payload,
@@ -332,15 +336,26 @@ class LLMClient:
         saw_finish = False
         malformed = False
         try:
-            async with http.stream("POST", "/chat/completions", json=payload) as resp:
+            async with (
+                asyncio.timeout(self.timeout),
+                http.stream("POST", "/chat/completions", json=payload) as resp,
+            ):
                 status = resp.status_code
                 resp_headers = dict(resp.headers)
                 if resp.status_code >= 400:
-                    body = (await resp.aread()).decode(errors="replace")[:300]
+                    # Read only the error prefix: a broken server must not
+                    # fill memory with an unbounded error body.
+                    body_raw = b""
+                    async for chunk in resp.aiter_bytes():
+                        body_raw += chunk
+                        if len(body_raw) >= 300:
+                            break
+                    body = body_raw[:300].decode(errors="replace")
                     self._record_exchange("/chat/completions", payload, status, resp_headers, body)
                     raise RequestError(f"HTTP {resp.status_code}: {body}", status=resp.status_code)
                 async for line in resp.aiter_lines():
-                    raw_lines.append(line)
+                    if self._dump is not None:  # only --dump-traffic needs the raw stream
+                        raw_lines.append(line)
                     line = line.strip()
                     if not line.startswith("data:"):
                         continue
@@ -349,20 +364,24 @@ class LLMClient:
                         continue
                     if data_str == "[DONE]":
                         saw_done = True
-                        frames.append("[DONE]")
+                        if self._dump is not None:
+                            frames.append("[DONE]")
                         break
                     now = time.perf_counter()
                     try:
                         chunk = json.loads(data_str)
                     except json.JSONDecodeError:
-                        frames.append(data_str)  # unparseable frame kept verbatim
                         malformed = True
+                        if self._dump is not None:
+                            frames.append(data_str)  # unparseable frame kept verbatim
                         continue
                     if not isinstance(chunk, dict):
-                        frames.append(chunk)
                         malformed = True
+                        if self._dump is not None:
+                            frames.append(chunk)
                         continue
-                    frames.append(chunk)
+                    if self._dump is not None:
+                        frames.append(chunk)
                     last_chunk_t = now
 
                     usage = _parse_usage(chunk.get("usage"))
@@ -412,7 +431,7 @@ class LLMClient:
                 raise RequestError("malformed SSE data frame")
             if not saw_done and not saw_finish:
                 raise RequestError("stream ended without [DONE] or finish_reason")
-        except httpx.TimeoutException as e:
+        except (httpx.TimeoutException, TimeoutError) as e:
             self._record_exchange(
                 "/chat/completions",
                 payload,

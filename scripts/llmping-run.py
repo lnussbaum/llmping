@@ -150,7 +150,7 @@ def _probe_timeout(target: dict[str, Any]) -> float:
     the whole cron tick hostage."""
     count = int(target.get("count") or 1)
     interval = float(target.get("interval") or 1.0)
-    timeout = float(target.get("timeout") or 30.0)
+    timeout = float(target.get("timeout") or 60.0)
     return count * (interval + timeout) + 120.0
 
 

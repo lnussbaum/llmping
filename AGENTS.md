@@ -101,8 +101,9 @@ no `config.yaml` — what to ping is given entirely on the command line.
   above for its contract).
 - Client never retries (httpx never retries by default, explicit in code
   because a retry would corrupt latency stats); errors surface as
-  `RequestError` with a `status`. Timeouts: default per-request 30 s,
-  connect 10 s.
+  `RequestError` with a `status`. `--timeout` is a **total deadline per
+  request** (default 60 s, streamed body included), not a per-read
+  inactivity gap; connect is capped at 10 s.
 - Streaming parses SSE; `usage_source` is `"server"` vs `"none"` — a cheap
   way to tell real servers (which honour `include_usage`) from wrappers.
   Ping's `tokens=N` comes from the server usage block; a server that sends

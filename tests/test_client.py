@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 import httpx
 import pytest
 
@@ -11,23 +13,28 @@ from tests.mockserver import MockOpenAIServer
 
 
 class _CannedStream(httpx.AsyncByteStream):
-    def __init__(self, *chunks: bytes):
+    def __init__(self, *chunks: bytes, delay: float = 0.0):
         self._chunks = chunks
+        self._delay = delay
 
     async def __aiter__(self):
         for chunk in self._chunks:
+            if self._delay:
+                await asyncio.sleep(self._delay)
             yield chunk
 
 
-def _stream_client(*chunks: bytes) -> LLMClient:
+def _stream_client(
+    *chunks: bytes, status: int = 200, delay: float = 0.0, timeout: float = 60.0
+) -> LLMClient:
     """Client wired to a canned SSE body — lets a test cut the stream short."""
-    client = LLMClient("http://stub/v1")
+    client = LLMClient("http://stub/v1", timeout=timeout)
     client._client = httpx.AsyncClient(
         base_url="http://stub/v1",
         transport=httpx.MockTransport(
             lambda request: httpx.Response(
-                200,
-                stream=_CannedStream(*chunks),
+                status,
+                stream=_CannedStream(*chunks, delay=delay),
                 headers={"content-type": "text/event-stream"},
             )
         ),
@@ -169,6 +176,30 @@ async def test_stream_finish_reason_without_done_is_accepted():
         res = await c.chat("m", [{"role": "user", "content": "hi"}], stream=True)
     assert res.content == "pong"
     assert res.finish_reason == "stop"
+
+
+async def test_timeout_is_a_total_deadline():
+    # Each gap stays below the per-read timeout, but the two chunks together
+    # exceed the total deadline: a trickle must not keep the request alive.
+    chunk = b'data: {"choices":[]}\n\n'
+    async with _stream_client(chunk, chunk, delay=0.1, timeout=0.15) as c:
+        with pytest.raises(RequestError, match="timeout after"):
+            await c.chat("m", [{"role": "user", "content": "hi"}], stream=True)
+
+
+async def test_request_timeout_is_a_total_deadline():
+    # The non-streaming path (--list-models) gets the same total deadline.
+    async with _stream_client(b"{}", delay=0.3, timeout=0.05) as c:
+        with pytest.raises(RequestError, match="timeout after"):
+            await c.models()
+
+
+async def test_error_body_is_bounded():
+    async with _stream_client(b"x" * 10_000, status=400) as c:
+        with pytest.raises(RequestError) as exc_info:
+            await c.chat("m", [{"role": "user", "content": "hi"}], stream=True)
+    assert "HTTP 400" in str(exc_info.value)
+    assert len(str(exc_info.value)) < 400  # the 10 kB body was truncated
 
 
 async def test_output_tokens_none_without_usage(mock_server, monkeypatch):

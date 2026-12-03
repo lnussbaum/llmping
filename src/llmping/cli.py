@@ -357,7 +357,12 @@ def cli(
         help="Rounds; 'inf' (or 'infinity'/'unlimited') = until Ctrl-C (default: 1)",
     ),
     interval: float = typer.Option(1.0, "-i", "--interval", help="Seconds between round starts"),
-    timeout: float = typer.Option(30.0, "-t", "--timeout", help="Per-request timeout (s)"),
+    timeout: float = typer.Option(
+        60.0,
+        "-t",
+        "--timeout",
+        help="Total deadline per request (s), including the streamed body",
+    ),
     extra_body: str = typer.Option(
         None,
         "--extra-body",
