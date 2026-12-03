@@ -722,7 +722,6 @@ class LLMClient:
     async def _chat_responses_stream(self, request: dict) -> ChatResult:
         result = ChatResult(streamed=True)
         first_token_t: float | None = None
-        last_chunk_t: float | None = None
         t0 = time.perf_counter()
         http = await self._get_client()
         raw_lines: list[str] = []
@@ -833,7 +832,7 @@ class LLMClient:
                         err = event.get("error") or {}
                         stream_error = err.get("message") or "responses stream error"
                         break
-                    last_chunk_t = now
+            end_t = time.perf_counter()
             self._record_exchange(
                 "/responses", request, status, resp_headers, "\n".join(raw_lines), decoded=frames
             )
@@ -866,7 +865,6 @@ class LLMClient:
             )
             raise RequestError(f"{type(e).__name__}: {e}") from e
 
-        end_t = last_chunk_t if last_chunk_t is not None else time.perf_counter()
         result.ttft_ms = (first_token_t - t0) * 1000 if first_token_t is not None else None
         result.e2e_ms = (end_t - t0) * 1000
         return result
@@ -912,7 +910,6 @@ class LLMClient:
     async def _chat_anthropic_stream(self, request: dict) -> ChatResult:
         result = ChatResult(streamed=True)
         first_token_t: float | None = None
-        last_chunk_t: float | None = None
         t0 = time.perf_counter()
         http = await self._get_client()
         raw_lines: list[str] = []
@@ -1027,7 +1024,7 @@ class LLMClient:
                         err = event.get("error") or {}
                         stream_error = err.get("message") or "anthropic stream error"
                         break
-                    last_chunk_t = now
+            end_t = time.perf_counter()
             self._record_exchange(
                 "/messages", request, status, resp_headers, "\n".join(raw_lines), decoded=frames
             )
@@ -1060,7 +1057,6 @@ class LLMClient:
             )
             raise RequestError(f"{type(e).__name__}: {e}") from e
 
-        end_t = last_chunk_t if last_chunk_t is not None else time.perf_counter()
         result.ttft_ms = (first_token_t - t0) * 1000 if first_token_t is not None else None
         result.e2e_ms = (end_t - t0) * 1000
         return result
@@ -1068,7 +1064,6 @@ class LLMClient:
     async def _chat_stream(self, payload: dict) -> ChatResult:
         result = ChatResult(streamed=True)
         first_token_t: float | None = None
-        last_chunk_t: float | None = None
         tool_acc: dict[int, dict[str, Any]] = {}
         t0 = time.perf_counter()
         http = await self._get_client()
@@ -1121,7 +1116,6 @@ class LLMClient:
                         continue
                     if self._dump is not None:
                         frames.append(chunk)
-                    last_chunk_t = now
 
                     usage = _parse_usage(chunk.get("usage"))
                     if usage:
@@ -1157,6 +1151,7 @@ class LLMClient:
                                 acc["args"].append(fn["arguments"])
                             if first_token_t is None:
                                 first_token_t = now
+            end_t = time.perf_counter()
             self._record_exchange(
                 "/chat/completions",
                 payload,
@@ -1193,7 +1188,6 @@ class LLMClient:
             )
             raise RequestError(f"{type(e).__name__}: {e}") from e
 
-        end_t = last_chunk_t if last_chunk_t is not None else time.perf_counter()
         result.ttft_ms = (first_token_t - t0) * 1000 if first_token_t is not None else None
         result.e2e_ms = (end_t - t0) * 1000
         result.tool_calls = [

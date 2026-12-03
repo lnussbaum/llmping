@@ -229,7 +229,7 @@ async def _run_scenario(client: LLMClient, entry: Target, scenario: Scenario) ->
     required_tool = scenario.required_tool
 
     ttft: float | None = None
-    e2e = 0.0
+    session_t0 = time.perf_counter()
     input_tokens = 0
     output_tokens = 0
     cached_tokens = 0
@@ -247,7 +247,9 @@ async def _run_scenario(client: LLMClient, entry: Target, scenario: Scenario) ->
             "ok": ok,
             "error": error,
             "ttft_ms": ttft,
-            "e2e_ms": e2e,
+            # Whole-session wall time (all turns + mocked exec + inter-turn
+            # processing), not the sum of the individual request latencies.
+            "e2e_ms": (time.perf_counter() - session_t0) * 1000,
             "input_tokens": input_tokens,
             "output_tokens": output_tokens,
             "cached_tokens": cached_tokens,
@@ -277,7 +279,6 @@ async def _run_scenario(client: LLMClient, entry: Target, scenario: Scenario) ->
         turns = turn
         if ttft is None:
             ttft = r.ttft_ms
-        e2e += r.e2e_ms or 0.0
         # input_tokens: the server's count for THIS turn's prompt; summing
         # over turns reports the whole conversation's billed input
         if r.usage is not None and r.usage.prompt_tokens is not None:

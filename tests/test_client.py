@@ -14,21 +14,25 @@ from tests.mockserver import MockOpenAIServer
 
 
 class _CannedStream(httpx.AsyncByteStream):
-    def __init__(self, *chunks: bytes, delay: float = 0.0):
+    def __init__(self, *chunks: bytes, delay: float = 0.0, tail_delay: float = 0.0):
         self._chunks = chunks
         self._delay = delay
+        self._tail_delay = tail_delay
 
     async def __aiter__(self):
         for chunk in self._chunks:
             if self._delay:
                 await asyncio.sleep(self._delay)
             yield chunk
+        if self._tail_delay:
+            await asyncio.sleep(self._tail_delay)
 
 
 def _stream_client(
     *chunks: bytes,
     status: int = 200,
     delay: float = 0.0,
+    tail_delay: float = 0.0,
     timeout: float = 60.0,
     api: str = "openai",
 ) -> LLMClient:
@@ -39,7 +43,7 @@ def _stream_client(
         transport=httpx.MockTransport(
             lambda request: httpx.Response(
                 status,
-                stream=_CannedStream(*chunks, delay=delay),
+                stream=_CannedStream(*chunks, delay=delay, tail_delay=tail_delay),
                 headers={"content-type": "text/event-stream"},
             )
         ),
@@ -181,6 +185,40 @@ async def test_stream_finish_reason_without_done_is_accepted():
         res = await c.chat("m", [{"role": "user", "content": "hi"}], stream=True)
     assert res.content == "pong"
     assert res.finish_reason == "stop"
+
+
+_TAIL_CHUNKS = {
+    # finish_reason without [DONE]: the loop reads to EOF, so the tail
+    # delay is part of the request, not an early [DONE] break.
+    "openai": [
+        b'data: {"choices":[{"delta":{"content":"pong"},"finish_reason":"stop"}]}\n\n',
+    ],
+    "anthropic": [
+        b'data: {"type":"content_block_start","index":0,'
+        b'"content_block":{"type":"text","text":""}}\n\n',
+        b'data: {"type":"content_block_delta","index":0,'
+        b'"delta":{"type":"text_delta","text":"pong"}}\n\n',
+        b'data: {"type":"message_stop"}\n\n',
+    ],
+    "responses": [
+        b'data: {"type":"response.output_text.delta","item_id":"m",'
+        b'"output_index":0,"delta":"pong"}\n\n',
+        b'data: {"type":"response.completed","response":{"status":"completed",'
+        b'"output":[{"type":"message","role":"assistant",'
+        b'"content":[{"type":"output_text","text":"pong"}]}],'
+        b'"usage":{"input_tokens":2,"output_tokens":1}}}\n\n',
+    ],
+}
+
+
+@pytest.mark.parametrize("api", ["openai", "anthropic", "responses"])
+async def test_stream_e2e_includes_stream_tail(api):
+    # The last parsed frame is not the end of the request: a delayed close
+    # must be included in e2e, not just the last chunk's arrival time.
+    async with _stream_client(*_TAIL_CHUNKS[api], api=api, tail_delay=0.2) as c:
+        res = await c.chat("m", [{"role": "user", "content": "hi"}], stream=True)
+    assert res.content == "pong"
+    assert res.e2e_ms is not None and res.e2e_ms >= 150
 
 
 async def test_timeout_is_a_total_deadline():

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from dataclasses import replace
 
@@ -568,6 +569,33 @@ async def test_ping_agentic_pipeline_session(mock_server):
     assert sample.ttft_ms is not None
     assert sample.chars is not None and sample.chars > 0
     assert stats[0].stats()["loss_pct"] == 0.0
+
+
+class _TwoTurnClient:
+    def __init__(self):
+        self.calls = 0
+
+    async def chat(self, *args, **kwargs):
+        self.calls += 1
+        if self.calls == 1:
+            return ChatResult(
+                tool_calls=[ToolCall(id="c1", name="read_file", arguments='{"path":"src/fib.py"}')],
+                e2e_ms=1.0,
+                ttft_ms=1.0,
+            )
+        # Inter-turn work is part of the session, not of any request.
+        await asyncio.sleep(0.05)
+        return ChatResult(content="fib and 42", e2e_ms=1.0, ttft_ms=1.0)
+
+
+async def test_scenario_e2e_is_session_wall_time():
+    client = _TwoTurnClient()
+    result = await _run_scenario(
+        client, Target(model="m", scenario="agentic-basic"), load_scenario("agentic-basic")
+    )
+    assert result["ok"]
+    assert result["turns"] == 2
+    assert result["e2e_ms"] is not None and result["e2e_ms"] >= 40
 
 
 async def test_ping_anthropic_pingpong(mock_server):
