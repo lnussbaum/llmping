@@ -202,6 +202,38 @@ async def test_error_body_is_bounded():
     assert len(str(exc_info.value)) < 400  # the 10 kB body was truncated
 
 
+async def test_usage_with_bad_types_is_ignored():
+    # A 200 response with string token counts (or non-dict details) must not
+    # turn into a TypeError when the session sums the usage.
+    chunk = (
+        b'data: {"choices":[],"usage":{"completion_tokens":"8","prompt_tokens":"5",'
+        b'"prompt_tokens_details":"oops"}}\n\n'
+        b"data: [DONE]\n\n"
+    )
+    async with _stream_client(chunk) as c:
+        res = await c.chat("m", [{"role": "user", "content": "hi"}], stream=True)
+    assert res.usage is not None
+    assert res.usage.completion_tokens is None
+    assert res.usage.prompt_tokens is None
+    assert res.usage.cached_tokens is None
+    assert res.output_tokens is None
+
+
+async def test_chat_plain_malformed_json_is_a_request_error():
+    seen: list[dict] = []
+    async with _stream_client(b"not json") as c:
+        c._dump = seen.append
+        with pytest.raises(RequestError, match="invalid chat response"):
+            await c.chat("m", [{"role": "user", "content": "hi"}])
+    assert seen and seen[0]["response"]["body_raw"] == "not json"
+
+
+async def test_models_malformed_json_is_a_request_error():
+    async with _stream_client(b"not json") as c:
+        with pytest.raises(RequestError, match="invalid /models response"):
+            await c.models()
+
+
 async def test_output_tokens_none_without_usage(mock_server, monkeypatch):
     # A server that sends NO usage block reports no token count — a chunk
     # count is not a token count, and the fallback mislabeled frames as

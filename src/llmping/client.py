@@ -46,13 +46,20 @@ class Usage:
     cached_tokens: int | None = None
 
 
-def _parse_usage(raw: dict | None) -> Usage | None:
-    if not raw:
+def _int_or_none(value: Any) -> int | None:
+    # JSON true is an int in Python; it is not a token count.
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _parse_usage(raw: Any) -> Usage | None:
+    if not isinstance(raw, dict) or not raw:
         return None
+    details = raw.get("prompt_tokens_details")
+    cached = details.get("cached_tokens") if isinstance(details, dict) else None
     return Usage(
-        completion_tokens=raw.get("completion_tokens"),
-        prompt_tokens=raw.get("prompt_tokens"),
-        cached_tokens=(raw.get("prompt_tokens_details") or {}).get("cached_tokens"),
+        completion_tokens=_int_or_none(raw.get("completion_tokens")),
+        prompt_tokens=_int_or_none(raw.get("prompt_tokens")),
+        cached_tokens=_int_or_none(cached),
     )
 
 
@@ -221,7 +228,21 @@ class LLMClient:
         transport/HTTP errors (no retries, like `chat`).
         """
         resp = await self._request("GET", "/models")
-        data = resp.json()
+        try:
+            data = resp.json()
+            if not isinstance(data, dict):
+                raise ValueError("response is not a JSON object")
+        except ValueError as e:
+            self._record_exchange(
+                "/models",
+                None,
+                resp.status_code,
+                dict(resp.headers),
+                resp.text,
+                method="GET",
+                note=f"invalid response: {e}",
+            )
+            raise RequestError(f"invalid /models response: {e}") from e
         self._record_exchange(
             "/models",
             None,
@@ -231,7 +252,7 @@ class LLMClient:
             decoded=data,
             method="GET",
         )
-        entries = data.get("data") if isinstance(data, dict) else None
+        entries = data.get("data")
         return [e["id"] for e in (entries or []) if isinstance(e, dict) and e.get("id")]
 
     # ------------------------------------------------------------------ chat
@@ -285,7 +306,20 @@ class LLMClient:
     async def _chat_plain(self, payload: dict) -> ChatResult:
         t0 = time.perf_counter()
         resp = await self._request("POST", "/chat/completions", payload)
-        data = resp.json()
+        try:
+            data = resp.json()
+            if not isinstance(data, dict):
+                raise ValueError("response is not a JSON object")
+        except ValueError as e:
+            self._record_exchange(
+                "/chat/completions",
+                payload,
+                resp.status_code,
+                dict(resp.headers),
+                resp.text,
+                note=f"invalid response: {e}",
+            )
+            raise RequestError(f"invalid chat response: {e}") from e
         self._record_exchange(
             "/chat/completions",
             payload,
