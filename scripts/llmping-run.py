@@ -272,6 +272,10 @@ def _fmt_ms(v: float | None) -> str:
     return f"{v:.0f} ms" if isinstance(v, (int, float)) else "?"
 
 
+def _fmt_pct(v: float | None) -> str:
+    return f"{v:.0f}%" if isinstance(v, (int, float)) else "?"
+
+
 _UPLOT_CSS_URL = "https://cdn.jsdelivr.net/npm/uplot@1.6.32/dist/uPlot.min.css"
 _UPLOT_JS_URL = "https://cdn.jsdelivr.net/npm/uplot@1.6.32/dist/uPlot.iife.js"
 
@@ -632,17 +636,18 @@ def cmd_report(args: argparse.Namespace) -> int:
     for name in sorted(by_target):
         runs = by_target[name]
         status, label = _target_status(runs)
-        loss_pts = _series(runs, ("report", "stats", "loss_pct"))
         e2e_pts = _series(runs, ("report", "stats", "e2e", "avg"))
-        ttft_pts = _series(runs, ("report", "stats", "ttft", "avg"))
+        # The card describes the newest run. A no-report run must show "?"
+        # rather than borrowing an older success's values.
+        last_stats = (runs[-1].get("report") or {}).get("stats") or {}
         cards.append(
             f'<div class="card"><a href="{_slug(name)}.html">'
             f'<span class="dot {status}"></span><span class="name">{html.escape(name)}</span>'
             f'<div class="muted">{html.escape(label)} · {len(runs)} runs</div>'
             '<div class="nums">'
-            f"<div><span>loss last</span>{loss_pts[-1][1]:.0f}%</div>"
-            f"<div><span>e2e avg</span>{_fmt_ms(e2e_pts[-1][1] if e2e_pts else None)}</div>"
-            f"<div><span>ttft avg</span>{_fmt_ms(ttft_pts[-1][1] if ttft_pts else None)}</div>"
+            f"<div><span>loss last</span>{_fmt_pct(last_stats.get('loss_pct'))}</div>"
+            f"<div><span>e2e avg</span>{_fmt_ms((last_stats.get('e2e') or {}).get('avg'))}</div>"
+            f"<div><span>ttft avg</span>{_fmt_ms((last_stats.get('ttft') or {}).get('avg'))}</div>"
             "</div>" + _sparkline(e2e_pts, "#4a9ec4", w=240, h=32) + "</a></div>"
         )
     index_body = (
