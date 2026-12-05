@@ -532,7 +532,7 @@ class LLMClient:
             )
             raise RequestError(f"{type(e).__name__}: {e}") from e
         if resp.status_code >= 400:
-            body = resp.text[:300]
+            body = resp.text
             self._record_exchange(
                 path, payload, resp.status_code, dict(resp.headers), body, method=method
             )
@@ -678,14 +678,12 @@ class LLMClient:
         return result
 
     async def _error_body(self, resp: httpx.Response) -> str:
-        """Read at most the error prefix; a broken server must not be able to
-        fill memory with an unbounded error body."""
-        body_raw = b""
-        async for chunk in resp.aiter_bytes():
-            body_raw += chunk
-            if len(body_raw) >= 300:
-                break
-        return body_raw[:300].decode(errors="replace")
+        """Read the whole error body: its tail carries the useful part (the
+        upstream/model group in a proxy's wrapped error), and --dump-traffic
+        records it verbatim for diagnosis. The request's total deadline
+        bounds the read, not an arbitrary byte cut."""
+        chunks = [chunk async for chunk in resp.aiter_bytes()]
+        return b"".join(chunks).decode(errors="replace")
 
     def _decode_json(
         self,

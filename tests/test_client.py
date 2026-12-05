@@ -237,12 +237,27 @@ async def test_request_timeout_is_a_total_deadline():
             await c.models()
 
 
-async def test_error_body_is_bounded():
-    async with _stream_client(b"x" * 10_000, status=400) as c:
+async def test_error_body_is_kept_whole():
+    body = b"x" * 10_000
+    seen: list[dict] = []
+    async with _stream_client(body, status=400) as c:
+        c._dump = seen.append
         with pytest.raises(RequestError) as exc_info:
             await c.chat("m", [{"role": "user", "content": "hi"}], stream=True)
     assert "HTTP 400" in str(exc_info.value)
-    assert len(str(exc_info.value)) < 400  # the 10 kB body was truncated
+    assert body.decode() in str(exc_info.value)
+    assert seen and seen[0]["response"]["body_raw"] == body.decode()
+
+
+async def test_non_stream_error_body_is_kept_whole():
+    body = b"y" * 10_000
+    seen: list[dict] = []
+    async with _stream_client(body, status=400) as c:
+        c._dump = seen.append
+        with pytest.raises(RequestError) as exc_info:
+            await c.chat("m", [{"role": "user", "content": "hi"}])
+    assert body.decode() in str(exc_info.value)
+    assert seen and seen[0]["response"]["body_raw"] == body.decode()
 
 
 async def test_usage_with_bad_types_is_ignored():
