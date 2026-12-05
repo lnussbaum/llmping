@@ -226,10 +226,14 @@ def _anthropic_next(messages: list) -> str | None:
 
 
 def _anthropic_usage(prompt_chars: int, completion_tokens: int, system_chars: int) -> dict:
+    # Anthropic's input_tokens excludes the cache buckets; the mock treats
+    # the system prompt as a cache hit, so only the rest is uncached input.
+    cached = max(0, system_chars // 4)
+    uncached = max(0, (prompt_chars - system_chars) // 4)
     return {
-        "input_tokens": max(1, prompt_chars // 4),
+        "input_tokens": max(1, uncached),
         "output_tokens": max(1, completion_tokens),
-        "cache_read_input_tokens": max(0, system_chars // 4),
+        "cache_read_input_tokens": cached,
     }
 
 

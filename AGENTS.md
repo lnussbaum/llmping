@@ -252,7 +252,10 @@ is no `config.yaml` — what to ping is given entirely on the command line.
     is parsed (Usage), summed per session, shown as `cached=` on the live
     line and folded into the summary's input line — `input tokens: N total
     (C cached) (all turns)` — making cache hit/miss observable instead of
-    guessed.
+    guessed. Anthropic splits the prompt across `input_tokens` (uncached),
+    `cache_creation_input_tokens` and `cache_read_input_tokens`: the
+    reported input size is their sum (like OpenAI's inclusive
+    `prompt_tokens`), while `cached=` stays the read bucket.
   - Round ok requires, in order: required tool called (tool-less scenarios
     skip this); **non-empty visible `content`** final answer
     (`reasoning_content` alone doesn't count — thinking models stop after a

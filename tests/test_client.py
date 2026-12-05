@@ -495,6 +495,67 @@ async def test_anthropic_wire_shape():
     assert seen["body"]["messages"] == [{"role": "user", "content": "hi"}]
 
 
+async def test_anthropic_usage_sums_cache_buckets():
+    # Anthropic splits the prompt across input_tokens (uncached),
+    # cache_creation_input_tokens (written) and cache_read_input_tokens
+    # (hit). Only the first is the wire's input_tokens; the reported prompt
+    # must be their sum, or a padded/cached prompt looks empty.
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "content": [{"type": "text", "text": "pong"}],
+                "stop_reason": "end_turn",
+                "usage": {
+                    "input_tokens": 103,
+                    "output_tokens": 7,
+                    "cache_creation_input_tokens": 150016,
+                    "cache_read_input_tokens": 11,
+                },
+            },
+        )
+
+    client = LLMClient("http://stub/v1", "tok", api="anthropic")
+    client._client = httpx.AsyncClient(
+        base_url="http://stub/v1", transport=httpx.MockTransport(handler)
+    )
+    async with client:
+        res = await client.chat("m", [{"role": "user", "content": "hi"}], max_tokens=8)
+    assert res.usage is not None
+    assert res.usage.prompt_tokens == 103 + 150016 + 11
+    assert res.usage.cached_tokens == 11  # hits, not cache writes
+
+
+async def test_anthropic_stream_zeroed_delta_keeps_usage():
+    # Some proxies echo zeroed input buckets in message_delta; that must not
+    # wipe the message_start prompt/cache totals.
+    client = _stream_client(
+        b"event: message_start\n"
+        b'data: {"type": "message_start", "message": {"usage": '
+        b'{"input_tokens": 103, "output_tokens": 1, '
+        b'"cache_creation_input_tokens": 150016, "cache_read_input_tokens": 11}}}\n\n'
+        b"event: content_block_start\n"
+        b'data: {"type": "content_block_start", "index": 0, '
+        b'"content_block": {"type": "text", "text": ""}}\n\n'
+        b"event: content_block_delta\n"
+        b'data: {"type": "content_block_delta", "index": 0, '
+        b'"delta": {"type": "text_delta", "text": "pong"}}\n\n'
+        b"event: message_delta\n"
+        b'data: {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, '
+        b'"usage": {"input_tokens": 0, "output_tokens": 7, '
+        b'"cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}}\n\n'
+        b"event: message_stop\n"
+        b'data: {"type": "message_stop"}\n\n',
+        api="anthropic",
+    )
+    async with client:
+        res = await client.chat("m", [{"role": "user", "content": "hi"}], stream=True)
+    assert res.content == "pong"
+    assert res.usage is not None
+    assert res.usage.prompt_tokens == 103 + 150016 + 11
+    assert res.usage.cached_tokens == 11
+
+
 async def test_anthropic_headers():
     client = LLMClient("http://stub/v1", "tok", api="anthropic")
     http = await client._get_client()

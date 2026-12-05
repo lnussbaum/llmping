@@ -217,18 +217,32 @@ def _anthropic_request(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def _merge_usage(result: ChatResult, raw: Any) -> None:
-    """Merge an Anthropic usage block (message_start or message_delta)."""
+    """Merge an Anthropic usage block (message_start or message_delta).
+
+    Anthropic's `input_tokens` counts only the uncached tail: the prompt is
+    split across `input_tokens`, `cache_creation_input_tokens` and
+    `cache_read_input_tokens`. Sum them so the reported input size matches
+    OpenAI's inclusive `prompt_tokens` (otherwise a cached/padded prompt
+    looks like it was never sent). `cached_tokens` stays the read bucket
+    (cache hits), not cache writes."""
     if not isinstance(raw, dict):
         return
     usage = result.usage or Usage()
     completion = _int_or_none(raw.get("output_tokens"))
-    prompt = _int_or_none(raw.get("input_tokens"))
     cached = _int_or_none(raw.get("cache_read_input_tokens"))
+    parts = [
+        _int_or_none(raw.get("input_tokens")),
+        _int_or_none(raw.get("cache_creation_input_tokens")),
+        cached,
+    ]
     if completion is not None:
         usage.completion_tokens = completion
-    if prompt is not None:
-        usage.prompt_tokens = prompt
-    if cached is not None:
+    # A message_delta that echoes zeroed input buckets must not wipe the
+    # message_start total (a real prompt is never zero tokens).
+    total = sum(part for part in parts if part is not None)
+    if total:
+        usage.prompt_tokens = total
+    if cached is not None and (cached or usage.cached_tokens is None):
         usage.cached_tokens = cached
     result.usage = usage
     result.usage_source = "server"

@@ -704,11 +704,13 @@ async def test_ping_responses_serial_reader(mock_server_serial_reader):
 # --- --pad: inert padding grows the prompt; input tokens are reported ------
 
 
-async def test_ping_pad_grows_prompt_tokens(mock_server):
+@pytest.mark.parametrize("api", ["openai", "anthropic"])
+async def test_ping_pad_grows_prompt_tokens(mock_server, api):
     # The mock counts 4 chars ≈ 1 token, so 4000 pad chars ≈ +1000 tokens.
     # Baseline vs padded input_tokens must differ by that much (rounded
-    # by the mock's integer counting).
-    async with LLMClient(mock_server.base_url) as client:
+    # by the mock's integer counting). Anthropic reports the prompt split
+    # across cache buckets, so this also guards the summed total.
+    async with LLMClient(mock_server.base_url, api=api) as client:
         base, _ = await run_ping(client, _cfg(), count=1, interval=0)
         padded, _ = await run_ping(client, [Target(model="m", padding=4000)], count=1, interval=0)
     b = base[0].samples[0].input_tokens
