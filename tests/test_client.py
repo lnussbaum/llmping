@@ -60,6 +60,51 @@ async def test_chat_non_stream(mock_server):
         assert res.usage_source == "server"
 
 
+async def test_chat_custom_headers():
+    # Provider `headers:` are sent verbatim, after the built-in auth header.
+    seen: httpx.Headers | None = None
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal seen
+        seen = request.headers
+        return httpx.Response(
+            200,
+            json={
+                "id": "x",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "m",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "pong"},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1},
+            },
+        )
+
+    client = LLMClient(
+        "http://stub/v1",
+        "tok",
+        headers={"x-litellm-enable-message-redaction": "true"},
+    )
+    # Keep the client _get_client() built (it owns the header setup) and swap
+    # only the transport, so the request goes through the real header path.
+    http = await client._get_client()
+    http._transport = httpx.MockTransport(handler)  # type: ignore[attr-defined]
+    try:
+        res = await client.chat("m", [{"role": "user", "content": "hi"}])
+    finally:
+        await client.close()
+
+    assert res.content == "pong"
+    assert seen is not None
+    assert seen["x-litellm-enable-message-redaction"] == "true"
+    assert seen["authorization"] == "Bearer tok"
+
+
 async def test_chat_stream_ground_truth_timing(mock_server):
     async with LLMClient(mock_server.base_url, "tok") as c:
         res = await c.chat(
@@ -803,6 +848,47 @@ async def test_models_list(mock_server):
     async with LLMClient(mock_server.base_url, "tok") as c:
         names = await c.models()
     assert names == MockOpenAIServer.DEFAULT_MODELS
+
+
+async def test_reasoning_effort_maps_to_each_wire_dialect(mock_server):
+    # One CLI spelling, three native shapes: chat keeps `reasoning_effort`,
+    # Responses nests it as reasoning.effort, Anthropic as
+    # output_config.effort — and the raw field must not leak into the
+    # translated dialects (both reject unknown top-level fields).
+    cases = [
+        ("openai", "reasoning_effort", "high"),
+        ("anthropic", "output_config", {"effort": "high"}),
+        ("responses", "reasoning", {"effort": "high"}),
+    ]
+    for api, key, expected in cases:
+        dumps: list[dict] = []
+        async with LLMClient(mock_server.base_url, "tok", api=api, dump_exchange=dumps.append) as c:
+            res = await c.chat(
+                "m",
+                [{"role": "user", "content": "Reply with the single word: pong."}],
+                max_tokens=8,
+                reasoning_effort="high",
+            )
+        assert "pong" in res.content
+        body = dumps[0]["request"]["body"]
+        assert body[key] == expected, (api, body)
+        if api != "openai":
+            assert "reasoning_effort" not in body, (api, body)
+
+
+async def test_reasoning_effort_extra_body_wins(mock_server):
+    # --extra-body is the escape hatch and still overrides any dedicated
+    # flag, exactly like max_tokens/temperature.
+    dumps: list[dict] = []
+    async with LLMClient(mock_server.base_url, "tok", dump_exchange=dumps.append) as c:
+        await c.chat(
+            "m",
+            [{"role": "user", "content": "Reply with the single word: pong."}],
+            max_tokens=8,
+            reasoning_effort="high",
+            extra_body={"reasoning_effort": "low"},
+        )
+    assert dumps[0]["request"]["body"]["reasoning_effort"] == "low"
 
 
 async def test_models_list_error():

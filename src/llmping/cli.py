@@ -2,14 +2,14 @@
 error · 130 Ctrl-C on `--count inf`.
 
 Single command — no subcommand. Usage shape: `llmping [--provider
-NAME] --model MODEL [--scenario NAME] [--extra-body JSON] [--pad N]
-[--nonce]` (exactly one model per run), or `--list-models` for a pure
-provider query. Endpoints/auth come from providers.yaml (with
-LLMPING_BASE_URL*/LLMPING_TOKEN* env fallback) — never from CLI flags,
-so secrets stay out of shell history and `ps`. What to ping is given
-on the command line (no config.yaml). Nothing is written to disk
-unless `--dump-traffic` is on (the JSON report is stdout-only; the
-run-dir path is printed when the dump is on).
+NAME] --model MODEL [--scenario NAME] [--extra-body JSON]
+[--reasoning-effort LEVEL] [--pad N] [--nonce]` (exactly one model per
+run), or `--list-models` for a pure provider query. Endpoints/auth come
+from providers.yaml (with LLMPING_BASE_URL*/LLMPING_TOKEN* env fallback) —
+never from CLI flags, so secrets stay out of shell history and `ps`. What
+to ping is given on the command line (no config.yaml). Nothing is
+written to disk unless `--dump-traffic` is on (the JSON report is
+stdout-only; the run-dir path is printed when the dump is on).
 """
 
 from __future__ import annotations
@@ -18,7 +18,7 @@ import asyncio
 import json
 import math
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any, Never, TypedDict
 
@@ -37,6 +37,7 @@ from llmping.config import (
     discover_providers,
     load_providers,
     normalize_api,
+    parse_headers,
 )
 from llmping.ping import ModelStats, PingStats, Sample, run_ping
 from llmping.scenario import DEFAULT_SCENARIO, SCENARIOS, ScenarioError, load_scenario
@@ -145,6 +146,9 @@ _SCENARIO_LISTING_IGNORES = (
     "--runs-dir",
     "--dump-traffic",
     "-d",
+    "--header",
+    "-H",
+    "--reasoning-effort",
 )
 
 
@@ -264,18 +268,22 @@ def _client(
     dump_exchange: Callable[[dict[str, Any]], None] | None = None,
     *,
     api: str | None = None,
+    headers: Mapping[str, str] | None = None,
 ) -> LLMClient:
     # Connection (base_url + token) comes from the provider entry only —
     # providers.yaml or the LLMPING_BASE_URL*/LLMPING_TOKEN* env vars.
     # There are deliberately no --base-url/--token flags: secrets on a
     # command line leak into shell history and ps. --api only overrides the
-    # wire protocol, never the endpoint or the token.
+    # wire protocol, never the endpoint or the token. --header is an
+    # explicit, repeated opt-in; CLI values win over YAML `headers:`.
+    merged = {**prov.headers, **(headers or {})}
     return LLMClient(
         prov.base_url,
         prov.token,
         timeout=timeout,
         api=api or prov.api,
         dump_exchange=dump_exchange,
+        headers=merged,
     )
 
 
@@ -285,13 +293,14 @@ def _list_models(
     fmt: str,
     *,
     api: str | None = None,
+    headers: Mapping[str, str] | None = None,
 ) -> Never:
     """`llmping --list-models`: GET {base_url}/models, print the advertised
     model IDs, exit 0. A failed request (timeout / transport / HTTP error)
     prints the error and exits 1 — the provider did not answer, like a lost
     ping. Pure query: no run dir, no report, nothing pinged.
     """
-    client = _client(prov, timeout, api=api)
+    client = _client(prov, timeout, api=api, headers=headers)
 
     async def _fetch() -> list[str]:
         try:
@@ -392,6 +401,21 @@ def cli(
         "--extra-body",
         help="Extra request body as a JSON object, e.g. '{\"temperature\": 0}'",
     ),
+    header: list[str] = typer.Option(
+        None,
+        "-H",
+        "--header",
+        help="Extra HTTP header 'Name: value' (repeatable; overrides providers.yaml)",
+    ),
+    reasoning_effort: str = typer.Option(
+        None,
+        "--reasoning-effort",
+        help=(
+            "Reasoning effort level (e.g. low|medium|high); maps to "
+            "reasoning_effort (openai), reasoning.effort (responses), "
+            "output_config.effort (anthropic)"
+        ),
+    ),
     padding: int = typer.Option(
         0,
         "--pad",
@@ -448,6 +472,11 @@ def cli(
         except ConfigError as exc:
             _err(str(exc))
             _exit(2)  # never returns
+    try:
+        cli_headers = parse_headers(header)
+    except ConfigError as exc:
+        _err(str(exc))
+        _exit(2)  # never returns
     console.quiet = fmt == "json"
 
     config, providers_path = _load_providers(providers)
@@ -468,6 +497,7 @@ def cli(
             for flag, name in (
                 ("--scenario", "scenario"),
                 ("--extra-body", "extra_body"),
+                ("--reasoning-effort", "reasoning_effort"),
                 ("--count", "count"),
                 ("--interval", "interval"),
                 ("--runs-dir", "runs_dir"),
@@ -477,7 +507,7 @@ def cli(
         ]
         if ignored:
             _warn(f"--list-models pings nothing — ignoring {', '.join(ignored)}")
-        _list_models(prov, timeout, fmt, api=api)  # never returns
+        _list_models(prov, timeout, fmt, api=api, headers=cli_headers)  # never returns
     if not model:
         _err(
             "missing --model (or pass --list-models, or a bare --scenario, "
@@ -494,6 +524,7 @@ def cli(
             model=model_name,
             scenario=scenario,
             extra_body=_parse_extra_body(extra_body),
+            reasoning_effort=reasoning_effort,
             padding=padding,
             nonce=nonce,
         )
@@ -560,7 +591,7 @@ def cli(
                 f"({escape(sample.error or '')})[/]"
             )
 
-    client = _client(prov, timeout, dump.record, api=api)
+    client = _client(prov, timeout, dump.record, api=api, headers=cli_headers)
 
     async def _run() -> tuple[list[PingStats], bool]:
         # Close the httpx client inside the very event loop that used it:

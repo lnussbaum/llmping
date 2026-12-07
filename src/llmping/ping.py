@@ -269,6 +269,7 @@ async def _run_scenario(client: LLMClient, entry: Target, scenario: Scenario) ->
                 # choice (thinking-mode servers 400 on it). Omitted for the
                 # tool-less probe: a tool_choice without tools is invalid.
                 tool_choice="auto" if tools else None,
+                reasoning_effort=entry.reasoning_effort,
                 extra_body=entry.extra_body,
             )
         except RequestError as e:

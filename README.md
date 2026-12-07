@@ -91,6 +91,8 @@ providers:
   - name: prod
     base_url: https://api.example.fr/v1
     token: s3cr3t
+    headers:                  # optional extra request headers, sent verbatim
+      x-litellm-enable-message-redaction: true
   - name: claude
     api: anthropic            # Messages API: POST /messages, x-api-key
     base_url: https://api.anthropic.com/v1
@@ -110,6 +112,39 @@ usage/cached tokens, `--list-models`, and all scenarios — including tool use �
 work on all three protocols. Anthropic thinking blocks and Responses
 reasoning items are counted in `chars=` but are not sent back on tool
 continuations, so extended thinking/reasoning with tools is not supported yet.
+
+`--reasoning-effort LEVEL` sets the model's reasoning effort using one
+spelling for every protocol; llmping translates it to the native field:
+
+| `--api` | request field |
+| --- | --- |
+| `openai` (chat completions) | `reasoning_effort` |
+| `responses` | `reasoning: {"effort": …}` |
+| `anthropic` | `output_config: {"effort": …}` |
+
+The level is passed through as given (lowercased), so provider-specific
+values such as `minimal`, `xhigh`, or `max` work too. `--extra-body` still
+overrides it, like any other payload field.
+
+A provider may carry extra request headers via `headers:` (a name → value
+map, sent verbatim on every request, including `--list-models`). Values are
+stringified, so unquoted YAML scalars like `true` work; an explicit header
+wins over llmping's built-in `Authorization` / `x-api-key` /
+`anthropic-version` defaults. Names matching a credential-bearing header
+(`Authorization`, `x-api-key`, `cookie`, …) are masked in `--dump-traffic`.
+
+You can also pass headers for one run with a repeatable `--header` / `-H`
+option, which overrides the provider's `headers:` entries by name:
+
+```bash
+llmping --provider prod --model gpt-oss-120b \
+  -H 'x-litellm-enable-message-redaction: true' \
+  --header 'x-routing: canary' --list-models
+```
+
+The value may contain colons (`-H 'x-url: https://…'`); only the first colon
+separates name from value. Headers given on the command line are visible in
+shell history and `ps`, so prefer providers.yaml for anything secret.
 
 Providers discovery: `--providers PATH` → `$LLMPING_PROVIDERS` →
 `./providers.yaml` → `~/.config/llmping/providers.yaml`
@@ -133,6 +168,8 @@ llmping --scenario                                        # list the valid scena
 llmping --provider prod --model gpt-oss-120b --scenario agentic-basic   # model must call read_file (mocked) → answer
 llmping --provider prod --model deepseek-v4-flash-0731 --scenario agentic  # read→write→compile→run pipeline (mocked)
 llmping --provider prod --model gpt-oss-120b --extra-body '{"reasoning_effort": "high"}'  # extra request body
+llmping --provider prod --model gpt-oss-120b --reasoning-effort high  # all three APIs; translated per dialect
+llmping --provider prod --model gpt-oss-120b -H 'x-litellm-enable-message-redaction: true'  # per-run header (repeatable)
 llmping --provider prod --model gpt-oss-120b --pad 8000   # grow the prompt; server-counted input tokens are reported
 llmping --provider prod --model gpt-oss-120b --nonce --pad 8000   # + bust the KV cache: true cold prefill each round
 llmping --provider prod --api anthropic --model claude-sonnet-4-5  # override the provider's wire protocol for this run
@@ -155,6 +192,10 @@ grows the prompt to exercise token accounting; input tokens are reported),
 `--nonce` (prepends a random per-round nonce to the first message — busts
 the server's KV/prefix cache so every round pays a true cold prefill; the
 server-reported cached token count shows up as `cached=`),
+`--header/-H 'Name: value'` (repeatable extra HTTP header for this run,
+overriding the provider's `headers:` by name),
+`--reasoning-effort LEVEL` (reasoning effort, translated to each protocol's
+native field),
 `--format table|json` (JSON prints the report on stdout, status on stderr).
 
 The JSON report carries `provider`, `api` (canonical), `model`, `scenario`, `base_url`,
@@ -166,7 +207,7 @@ The `--list-models --format json` payload carries `provider`, `api`,
 
 The CLI is one command — no subcommand.
 Short options: `-p` provider, `-a` api, `-m` model, `-s` scenario, `-c` count,
-`-i` interval, `-t` timeout, `-d` dump-traffic, `-f` format, `-l`
+`-i` interval, `-t` timeout, `-H` header, `-d` dump-traffic, `-f` format, `-l`
 list-models, `-V` version, `-h` help (values attach too: `-mmistral`,
 `-fjson`).
 

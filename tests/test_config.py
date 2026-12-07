@@ -16,6 +16,7 @@ from llmping.config import (
     Target,
     discover_providers,
     load_providers,
+    parse_headers,
 )
 
 PROV = """providers:
@@ -79,6 +80,71 @@ def test_providers_api_aliases(tmp_path):
 """
     pc = load_providers(_write(tmp_path, text))
     assert [p.api for p in pc.providers] == ["openai", "anthropic", "responses"]
+
+
+def test_providers_headers_parsed_and_stringified(tmp_path):
+    text = """providers:
+  - name: gated
+    base_url: https://api.example.fr/v1
+    headers:
+      x-litellm-enable-message-redaction: true
+      x-retries: 3
+      x-quoted: "keep  spaces"
+"""
+    pc = load_providers(_write(tmp_path, text))
+    assert pc.providers[0].headers == {
+        "x-litellm-enable-message-redaction": "true",  # unquoted bool
+        "x-retries": "3",  # unquoted int
+        "x-quoted": "keep  spaces",
+    }
+
+
+def test_providers_headers_default_empty(tmp_path):
+    pc = load_providers(_write(tmp_path, PROV))
+    assert pc.providers[0].headers == {}
+
+
+@pytest.mark.parametrize(
+    "yaml_headers, match",
+    [
+        ("      bad name: x\n", "invalid HTTP header name"),
+        ("      x-ok:\n        nested: x\n", "must be a string"),
+        ('      x-ok: "a\\nb"\n', "must not contain newlines"),
+    ],
+)
+def test_providers_headers_invalid(tmp_path, yaml_headers, match):
+    text = "providers:\n  - name: p\n    base_url: http://x:1/v1\n    headers:\n" + yaml_headers
+    with pytest.raises(ConfigError, match=match):
+        load_providers(_write(tmp_path, text))
+
+
+def test_parse_headers_cli():
+    assert parse_headers(None) == {}
+    assert parse_headers(
+        [
+            "x-litellm-enable-message-redaction: true",
+            "x-two: 2",
+            "x-url: https://example.fr/a:b",  # only the first colon splits
+        ]
+    ) == {
+        "x-litellm-enable-message-redaction": "true",
+        "x-two": "2",
+        "x-url": "https://example.fr/a:b",
+    }
+
+
+@pytest.mark.parametrize(
+    "raw, match",
+    [
+        ("no-colon", "Name: value"),
+        (": value", "invalid HTTP header name"),
+        ("bad name: value", "invalid HTTP header name"),
+        ("x-ok: a\nb", "must not contain newlines"),
+    ],
+)
+def test_parse_headers_cli_invalid(raw, match):
+    with pytest.raises(ConfigError, match=match):
+        parse_headers([raw])
 
 
 def test_providers_unknown_api_rejected(tmp_path):
@@ -243,6 +309,17 @@ def test_target_scenario_named():
     # `scenario:` names a code-defined scenario; pingpong is the default.
     assert Target(model="m", scenario="agentic-basic").scenario == "agentic-basic"
     assert Target(model="m", scenario="pingpong").scenario == "pingpong"
+
+
+def test_target_reasoning_effort():
+    assert Target(model="m").reasoning_effort is None
+    # normalized to lowercase (the wire values are case-sensitive)
+    assert Target(model="m", reasoning_effort=" High ").reasoning_effort == "high"
+
+
+def test_target_reasoning_effort_empty_rejected():
+    with pytest.raises(ConfigError, match="reasoning_effort"):
+        Target(model="m", reasoning_effort="   ")
 
 
 def test_target_scenario_empty_rejected():

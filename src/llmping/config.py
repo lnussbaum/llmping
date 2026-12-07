@@ -6,8 +6,9 @@ There is **no** `config.yaml`: what to ping is given on the command line
 targets to maintain.
 
     providers := providers!
-    provider  := { name!, api?, base_url?, token? }
-    target    := { model!, scenario?, extra_body? }   # built by the CLI, not YAML
+    provider  := { name!, api?, base_url?, token?, headers? }
+    target    := { model!, scenario?, extra_body?, reasoning_effort? }
+                 # built by the CLI, not YAML
 
 `api` selects the wire protocol: `openai` (the default, `/chat/completions`),
 `anthropic` (Messages API, `/messages`, `x-api-key` auth), or `responses`
@@ -51,6 +52,9 @@ class ConfigError(Exception):
 
 
 _ENV_NAME_RE = re.compile(r"[^A-Z0-9]+")
+
+# RFC 7230 token: what a header name may contain.
+_HEADER_NAME_RE = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
 
 ApiName = Literal["openai", "anthropic", "responses"]
 
@@ -102,6 +106,41 @@ def _env_token(name: str) -> str | None:
     return os.environ.get("LLMPING_TOKEN") or None
 
 
+def _header_value(name: Any, value: Any) -> str:
+    """Validate one HTTP header pair; scalar values are stringified.
+
+    YAML turns unquoted `true`/`3` into bool/int, but the wire wants text —
+    normalize those instead of forcing users to quote every flag value.
+    """
+    if not isinstance(name, str) or not _HEADER_NAME_RE.fullmatch(name):
+        raise ConfigError(f"invalid HTTP header name: {name!r}")
+    if isinstance(value, bool):
+        value = "true" if value else "false"
+    elif isinstance(value, (int, float)):
+        value = str(value)
+    if not isinstance(value, str):
+        raise ConfigError(f"header {name!r} must be a string (quote the value in YAML)")
+    if "\r" in value or "\n" in value:
+        raise ConfigError(f"header {name!r} value must not contain newlines")
+    return value
+
+
+def parse_headers(values: list[str] | None) -> dict[str, str]:
+    """Parse repeated `--header 'Name: value'` CLI values (later wins).
+
+    The value may itself contain colons (`x-url: https://…`); only the first
+    one separates name from value.
+    """
+    out: dict[str, str] = {}
+    for raw in values or []:
+        name, sep, value = raw.partition(":")
+        if not sep:
+            raise ConfigError(f"--header must be 'Name: value', got {raw!r}")
+        key = name.strip()
+        out[key] = _header_value(key, value.strip())
+    return out
+
+
 class ProviderEntry(BaseModel):
     """One named endpoint + auth, from providers.yaml, with env fallback for
     `base_url` / `token` when the YAML key is missing (or empty).
@@ -117,11 +156,26 @@ class ProviderEntry(BaseModel):
     api: ApiName = "openai"
     base_url: str = ""
     token: str = ""
+    # Extra request headers, verbatim (e.g. a gateway's routing/feature flags).
+    # Scalar YAML values are stringified so `x-flag: true` works unquoted.
+    headers: dict[str, str] = Field(default_factory=dict)
 
     @field_validator("api", mode="before")
     @classmethod
     def _api_alias(cls, value: Any) -> Any:
         return normalize_api(value) if isinstance(value, str) else value
+
+    @field_validator("headers", mode="before")
+    @classmethod
+    def _headers(cls, value: Any) -> dict[str, str]:
+        if value is None:
+            return {}
+        if not isinstance(value, dict):
+            raise ConfigError("headers must be a mapping of header name to value")
+        out: dict[str, str] = {}
+        for name, val in value.items():
+            out[name] = _header_value(name, val)
+        return out
 
     @model_validator(mode="before")
     @classmethod
@@ -198,6 +252,10 @@ class Target(BaseModel):
     # plain probe (one turn, no tools). Every target runs a scenario.
     scenario: str = DEFAULT_SCENARIO
     extra_body: dict[str, Any] = Field(default_factory=dict)
+    # Reasoning effort level, spelled the OpenAI-chat way on the CLI. Each
+    # wire protocol gets its native equivalent (chat: `reasoning_effort`,
+    # Responses: `reasoning.effort`, Anthropic: `output_config.effort`).
+    reasoning_effort: str | None = None
     # Inert characters appended to the first user message, to artificially
     # grow the prompt (e.g. measure token accounting at a given size). 0 = off.
     padding: int = Field(default=0, ge=0)
@@ -240,6 +298,16 @@ class Target(BaseModel):
         if not isinstance(v, dict):
             raise ConfigError("extra_body must be a JSON object")
         return v
+
+    @field_validator("reasoning_effort")
+    @classmethod
+    def _reasoning_effort(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        level = v.strip().lower()
+        if not level:
+            raise ConfigError("reasoning_effort must be a non-empty level")
+        return level
 
 
 def discover_providers(explicit: str | None) -> Path:

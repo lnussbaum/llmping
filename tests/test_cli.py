@@ -248,6 +248,8 @@ def test_list_models_warns_on_ignored_flags(tmp_path, mock_server):
             "agentic-basic",
             "--count",
             "3",
+            "--reasoning-effort",
+            "high",
             "--dump-traffic",
             "--runs-dir",
             str(runs),
@@ -256,7 +258,7 @@ def test_list_models_warns_on_ignored_flags(tmp_path, mock_server):
     assert result.exit_code == 0, result.output
     out = result.output + result.stderr
     assert "[WARN]" in out
-    for flag in ("--scenario", "--count", "--dump-traffic", "--runs-dir"):
+    for flag in ("--scenario", "--count", "--reasoning-effort", "--dump-traffic", "--runs-dir"):
         assert flag in out, flag
     assert "gpt-oss-120b" in result.output  # still answers the query
     assert not runs.exists()  # pure query writes nothing
@@ -859,6 +861,81 @@ def test_version_flag(tmp_path):
     short = runner.invoke(app, ["-V"])
     assert short.exit_code == 0
     assert short.output == result.output
+
+
+def test_header_flag_reaches_client_and_overrides_provider(tmp_path, mock_server, monkeypatch):
+    pv = tmp_path / "providers.yaml"
+    pv.write_text(
+        f"providers:\n  - name: mock\n    base_url: {mock_server.base_url}\n"
+        "    token: sekret\n    headers:\n"
+        "      x-from-provider: yaml\n      x-both: yaml\n"
+    )
+    from llmping.client import LLMClient
+
+    seen: dict[str, str] = {}
+    real_models = LLMClient.models
+
+    async def spy(self):
+        seen.update(self.headers)
+        return await real_models(self)
+
+    monkeypatch.setattr(LLMClient, "models", spy)
+    result = runner.invoke(
+        app,
+        [
+            "--providers",
+            str(pv),
+            "-l",
+            "-p",
+            "mock",
+            "-H",
+            "x-both: cli",
+            "--header",
+            "x-cli: 1",
+            "--header",
+            "x-url: https://example.fr/a:b",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert seen == {
+        "x-from-provider": "yaml",
+        "x-both": "cli",  # CLI wins over providers.yaml
+        "x-cli": "1",
+        "x-url": "https://example.fr/a:b",
+    }
+
+
+def test_header_flag_bad_syntax_exit2(tmp_path, mock_server):
+    pv = _write_providers(tmp_path, mock_server.base_url)
+    result = runner.invoke(app, [*_ping_args(pv, model="mistral"), "-H", "no-colon"])
+    assert result.exit_code == 2
+    assert "Name: value" in (result.output + result.stderr)
+
+
+def test_reasoning_effort_flag_reaches_client(tmp_path, mock_server, monkeypatch):
+    # One flag for all protocols; the client translates it per dialect. Here
+    # we only check the CLI plumbs it (and normalises the level) into chat().
+    pv = _write_providers(tmp_path, mock_server.base_url)
+    from llmping.client import LLMClient
+
+    seen: dict = {}
+    real_chat = LLMClient.chat
+
+    async def spy(self, *args, **kwargs):
+        seen.update(kwargs)
+        return await real_chat(self, *args, **kwargs)
+
+    monkeypatch.setattr(LLMClient, "chat", spy)
+    result = runner.invoke(app, _ping_args(pv, model="m", extra=["--reasoning-effort", "High"]))
+    assert result.exit_code == 0, result.output
+    assert seen["reasoning_effort"] == "high"
+
+
+def test_reasoning_effort_empty_exit2(tmp_path, mock_server):
+    pv = _write_providers(tmp_path, mock_server.base_url)
+    result = runner.invoke(app, [*_ping_args(pv, model="m"), "--reasoning-effort", "  "])
+    assert result.exit_code == 2
+    assert "reasoning_effort" in (result.output + result.stderr)
 
 
 def test_list_models_short_flag(tmp_path, mock_server):

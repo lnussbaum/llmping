@@ -23,14 +23,16 @@ actually wired and the conventions to keep.
 ## Config — one file
 
 Config is **one file**: `providers.yaml` (gitignored) holds named endpoints +
-auth only (`providers:` list of `name` / `api` / `base_url` / `token`). There
-is no `config.yaml` — what to ping is given entirely on the command line.
+auth only (`providers:` list of `name` / `api` / `base_url` / `token` /
+optional `headers`). There is no `config.yaml` — what to ping is given
+entirely on the command line.
 
 - A **target** = `--model MODEL` against the run's one provider, plus the
   scenario to run (`--scenario NAME`, default `pingpong`), optional
-  `--extra-body JSON`, and optional prompt shaping (`--pad N`, `--nonce`).
-  The CLI builds a slim `Target(model, scenario, extra_body, padding,
-  nonce)` — no name, no provider field
+  `--extra-body JSON`, optional `--reasoning-effort LEVEL`, and optional
+  prompt shaping (`--pad N`, `--nonce`).
+  The CLI builds a slim `Target(model, scenario, extra_body,
+  reasoning_effort, padding, nonce)` — no name, no provider field
   (`src/llmping/config.py`, plus a wrap validator so any pydantic failure
   surfaces as `ConfigError` → exit 2).
 - One run = one provider + **one model**: `--provider NAME` (optional —
@@ -54,6 +56,33 @@ is no `config.yaml` — what to ping is given entirely on the command line.
   `$LLMPING_TOKEN` (`src/llmping/config.py`, env resolution in
   `ProviderEntry._env_fallback`). Explicit YAML always wins over env
   — including an explicit empty `token: ""` ("no auth", header omitted).
+- `headers:` is an optional name → value map on a provider, sent verbatim on
+  every request (including `--list-models`). Scalar YAML values are
+  stringified (`true` → `"true"`) so unquoted flags work; header names are
+  validated as RFC 7230 tokens and values may not contain CR/LF. Custom
+  headers are applied **after** the built-in auth/`anthropic-version`
+  headers, so an explicit header wins. They are recorded in
+  `--dump-traffic` request headers (credential-bearing names masked by
+  `redact_headers`).
+- **`--header` / `-H 'Name: value'`** (repeatable) adds/overrides headers for
+  one run and for `--list-models`; CLI values win over the provider's
+  `headers:` by name (merge in `_client`). Parsing lives in
+  `config.parse_headers` (first colon splits; value may contain colons,
+  missing colon ⇒ exit 2) and shares `_header_value` validation with the
+  YAML path. Unlike `--base-url`/`--token` this flag exists because the user
+  asked for it explicitly, but docs warn that header values on a command
+  line are visible in shell history and `ps` — provider YAML is the safer
+  place for secrets. A bare `--scenario` listing warns about `--header` as
+  ignored.
+- **`--reasoning-effort LEVEL`** is one CLI spelling for three native
+  fields: `reasoning_effort` (openai chat, left as-is), `reasoning:
+  {"effort": LEVEL}` (responses) and `output_config: {"effort": LEVEL}`
+  (anthropic). The value is stripped + lowercased in `Target` (empty ⇒
+  exit 2); llmping does not restrict the ladder (servers differ:
+  `minimal`/`low`/`medium`/`high`/`xhigh`/`max`), so an unsupported level
+  surfaces as the server's own 4xx loss. `--extra-body` still wins, like
+  any payload field. Ignored (with a warning) by `--list-models` and the
+  bare `--scenario` listing.
 - `api` selects the **wire protocol**, not the model: `openai` (the default:
   `POST /chat/completions`, `Authorization: Bearer`), `anthropic` (the
   Messages API: `POST /messages`, `x-api-key` + `anthropic-version:
@@ -110,8 +139,9 @@ is no `config.yaml` — what to ping is given entirely on the command line.
   `{base_url}/models` via `client.models()` (`_list_models` in cli.py),
   print the advertised model IDs, exit 0. No ping, no run dir, no `--model`
   (combining `--list-models` with `--model` → exit 2); run-only flags
-  (`--scenario`, `--extra-body`, `--count`, `--interval`, `--runs-dir`,
-  `--dump-traffic`) are ignored with a stderr warning. A failed
+  (`--scenario`, `--extra-body`, `--reasoning-effort`, `--count`,
+  `--interval`, `--runs-dir`, `--dump-traffic`) are ignored with a stderr
+  warning. A failed
   request (timeout/connect/HTTP) prints the error and exits 1, like a lost ping.
   The mock server advertises `MockOpenAIServer.DEFAULT_MODELS`
   (`gpt-oss-120b`, `mistral-small-4-119b`) on `GET /v1/models` and serves

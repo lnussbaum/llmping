@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -191,9 +191,18 @@ def _anthropic_request(payload: dict[str, Any]) -> dict[str, Any]:
     if payload.get("stop") is not None:
         stop = payload["stop"]
         request["stop_sequences"] = [stop] if isinstance(stop, str) else stop
-    for key in ("temperature", "top_p", "top_k", "thinking", "metadata"):
+    for key in ("temperature", "top_p", "top_k", "thinking", "metadata", "output_config"):
         if payload.get(key) is not None:
             request[key] = payload[key]
+    # reasoning_effort is the chat-completions spelling; the Messages API's
+    # equivalent is output_config.effort. Merge with any output_config a
+    # caller supplied (extra-body), keeping the effort level explicit.
+    effort = payload.get("reasoning_effort")
+    if effort is not None:
+        existing = request.get("output_config")
+        request["output_config"] = (
+            {**existing, "effort": effort} if isinstance(existing, dict) else {"effort": effort}
+        )
     # Preserve fields arriving through --extra-body (e.g. top_p) while
     # dropping the OpenAI-only knobs Anthropic would reject.
     openai_only = {
@@ -205,6 +214,7 @@ def _anthropic_request(payload: dict[str, Any]) -> dict[str, Any]:
         "tools",
         "tool_choice",
         "temperature",
+        "reasoning_effort",
         "seed",
         "stop",
         "response_format",
@@ -334,6 +344,14 @@ def _responses_request(payload: dict[str, Any]) -> dict[str, Any]:
     for key in ("temperature", "top_p", "reasoning", "text", "metadata", "parallel_tool_calls"):
         if payload.get(key) is not None:
             request[key] = payload[key]
+    # reasoning_effort is the chat-completions spelling; the Responses API
+    # nests it as reasoning.effort (merging any other reasoning options).
+    effort = payload.get("reasoning_effort")
+    if effort is not None:
+        existing = request.get("reasoning")
+        request["reasoning"] = (
+            {**existing, "effort": effort} if isinstance(existing, dict) else {"effort": effort}
+        )
     chat_only = {
         "model",
         "messages",
@@ -343,6 +361,7 @@ def _responses_request(payload: dict[str, Any]) -> dict[str, Any]:
         "tools",
         "tool_choice",
         "temperature",
+        "reasoning_effort",
         "seed",
         "stop",
         "response_format",
@@ -416,11 +435,13 @@ class LLMClient:
         timeout: float = DEFAULT_TIMEOUT,
         api: str = "openai",
         dump_exchange: Callable[[dict[str, Any]], None] | None = None,
+        headers: Mapping[str, str] | None = None,
     ):
         self.base_url = base_url.rstrip("/")
         self.token = token
         self.timeout = timeout
         self.api = api
+        self.headers = dict(headers or {})
         self._dump = dump_exchange
         self._client: httpx.AsyncClient | None = None
 
@@ -446,10 +467,12 @@ class LLMClient:
         if self._dump is None:
             return
         auth_header = "x-api-key" if self.api == "anthropic" else "authorization"
+        request_headers: dict[str, str] = {auth_header: "***"} if self.token else {}
+        request_headers.update(self.headers)
         request: dict[str, Any] = {
             "method": method,
             "url": self.base_url + path,
-            "headers": {auth_header: "***"} if self.token else {},
+            "headers": redact_headers(request_headers),
         }
         if payload is not None:
             request["body"] = payload
@@ -476,6 +499,9 @@ class LLMClient:
                     headers["x-api-key"] = self.token
             elif self.token:
                 headers["Authorization"] = f"Bearer {self.token}"
+            # Custom headers come last so an explicit provider header wins
+            # over the built-in auth/protocol defaults.
+            headers.update(self.headers)
             self._client = httpx.AsyncClient(
                 base_url=self.base_url,
                 headers=headers,
@@ -590,6 +616,7 @@ class LLMClient:
         seed: int | None = None,
         stop: list[str] | str | None = None,
         response_format: dict | None = None,
+        reasoning_effort: str | None = None,
         extra_body: dict | None = None,
         stream_options: dict | None = None,
     ) -> ChatResult:
@@ -610,6 +637,11 @@ class LLMClient:
             payload["stop"] = stop
         if response_format is not None:
             payload["response_format"] = response_format
+        if reasoning_effort is not None:
+            # One spelling on the CLI; each dialect translates it (chat keeps
+            # it as-is, Responses nests it under `reasoning`, Anthropic under
+            # `output_config`). `--extra-body` still wins, as with any field.
+            payload["reasoning_effort"] = reasoning_effort
         if extra_body:
             payload.update(extra_body)  # shallow merge into top level
         if self.api == "responses":
