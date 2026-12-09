@@ -162,7 +162,9 @@ entirely on the command line.
   because a retry would corrupt latency stats); errors surface as
   `RequestError` with a `status`. `--timeout` is a **total deadline per
   request** (default 60 s, streamed body included), not a per-read
-  inactivity gap; connect is capped at 10 s.
+  inactivity gap; connect is capped at 10 s. HTTP error bodies retain a
+  bounded 64 KiB tail with an explicit truncation marker (in both the error
+  and traffic dump); successful response bodies are unaffected.
 - Streaming reassembles complete SSE events (multiple `data:` lines joined
   at the blank-line boundary). Responses `failed` and `incomplete` envelopes
   are losses in plain and streaming modes, and `[DONE]` alone is not a

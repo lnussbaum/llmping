@@ -19,6 +19,7 @@ from llmping.recording import redact_headers
 
 DEFAULT_TIMEOUT = 60.0
 ANTHROPIC_VERSION = "2023-06-01"
+ERROR_BODY_LIMIT = 64 * 1024
 
 
 class HttpTransport:
@@ -125,9 +126,26 @@ class HttpTransport:
             # a trickle would otherwise keep the request alive forever.
             async with asyncio.timeout(self.timeout):
                 if method == "GET":
-                    resp = await http.get(path)
+                    stream = http.stream("GET", path)
                 else:
-                    resp = await http.post(path, json=payload)
+                    stream = http.stream("POST", path, json=payload)
+                async with stream as resp:
+                    if resp.status_code >= 400:
+                        body = await self._error_body(resp)
+                        self._record_exchange(
+                            path,
+                            payload,
+                            resp.status_code,
+                            dict(resp.headers),
+                            body,
+                            method=method,
+                        )
+                        raise RequestError(
+                            f"HTTP {resp.status_code}: {body}", status=resp.status_code
+                        )
+                    # Successful JSON responses are still read in full and
+                    # remain usable after the stream context closes.
+                    await resp.aread()
         except (httpx.TimeoutException, TimeoutError) as e:
             self._record_exchange(
                 path,
@@ -150,21 +168,30 @@ class HttpTransport:
                 note=f"{type(e).__name__}: {e}",
             )
             raise RequestError(f"{type(e).__name__}: {e}") from e
-        if resp.status_code >= 400:
-            body = resp.text
-            self._record_exchange(
-                path, payload, resp.status_code, dict(resp.headers), body, method=method
-            )
-            raise RequestError(f"HTTP {resp.status_code}: {body}", status=resp.status_code)
         return resp
 
     async def _error_body(self, resp: httpx.Response) -> str:
-        """Read the whole error body: its tail carries the useful part (the
-        upstream/model group in a proxy's wrapped error), and --dump-traffic
-        records it verbatim for diagnosis. The request's total deadline
-        bounds the read, not an arbitrary byte cut."""
-        chunks = [chunk async for chunk in resp.aiter_bytes()]
-        return b"".join(chunks).decode(errors="replace")
+        """Read an error body while retaining at most ERROR_BODY_LIMIT bytes.
+
+        Wrapped proxy errors often put the useful upstream/model detail in the
+        tail. Keep that tail with an explicit size marker instead of allowing
+        a broken or hostile endpoint to grow memory without a byte bound.
+        """
+        total = 0
+        tail = bytearray()
+        async for chunk in resp.aiter_bytes():
+            total += len(chunk)
+            if len(chunk) >= ERROR_BODY_LIMIT:
+                tail = bytearray(chunk[-ERROR_BODY_LIMIT:])
+            else:
+                tail.extend(chunk)
+                if len(tail) > ERROR_BODY_LIMIT:
+                    del tail[:-ERROR_BODY_LIMIT]
+        text = bytes(tail).decode(errors="replace")
+        if total > ERROR_BODY_LIMIT:
+            omitted = total - ERROR_BODY_LIMIT
+            return f"[truncated {omitted} bytes; kept last {ERROR_BODY_LIMIT}]\n{text}"
+        return text
 
     def _decode_json(
         self,

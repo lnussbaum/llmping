@@ -10,6 +10,7 @@ import pytest
 
 from llmping.client import LLMClient, RequestError
 from llmping.scenario import READ_FILE_TOOL
+from llmping.transport import ERROR_BODY_LIMIT
 from tests.mockserver import MockOpenAIServer
 
 
@@ -432,27 +433,42 @@ async def test_request_timeout_is_a_total_deadline():
             await c.models()
 
 
-async def test_error_body_is_kept_whole():
-    body = b"x" * 10_000
+async def test_error_body_keeps_bounded_tail():
+    body = b"x" * (ERROR_BODY_LIMIT + 1000) + b"tail"
     seen: list[dict] = []
     async with _stream_client(body, status=400) as c:
         c._dump = seen.append
         with pytest.raises(RequestError) as exc_info:
             await c.chat("m", [{"role": "user", "content": "hi"}], stream=True)
     assert "HTTP 400" in str(exc_info.value)
-    assert body.decode() in str(exc_info.value)
-    assert seen and seen[0]["response"]["body_raw"] == body.decode()
+    assert "truncated 1004 bytes" in str(exc_info.value)
+    assert str(exc_info.value).endswith("tail")
+    assert len(str(exc_info.value)) < ERROR_BODY_LIMIT + 500
+    assert seen
+    assert seen[0]["response"]["body_raw"].endswith("tail")
+    assert "truncated 1004 bytes" in seen[0]["response"]["body_raw"]
 
 
-async def test_non_stream_error_body_is_kept_whole():
-    body = b"y" * 10_000
+async def test_non_stream_error_body_keeps_bounded_tail():
+    body = b"y" * (ERROR_BODY_LIMIT + 1000) + b"tail"
     seen: list[dict] = []
     async with _stream_client(body, status=400) as c:
         c._dump = seen.append
         with pytest.raises(RequestError) as exc_info:
             await c.chat("m", [{"role": "user", "content": "hi"}])
+    assert "truncated 1004 bytes" in str(exc_info.value)
+    assert str(exc_info.value).endswith("tail")
+    assert len(str(exc_info.value)) < ERROR_BODY_LIMIT + 500
+    assert seen and seen[0]["response"]["body_raw"].endswith("tail")
+
+
+async def test_small_error_body_is_kept_whole():
+    body = b"wrapped upstream detail"
+    async with _stream_client(body, status=400) as c:
+        with pytest.raises(RequestError) as exc_info:
+            await c.chat("m", [{"role": "user", "content": "hi"}])
     assert body.decode() in str(exc_info.value)
-    assert seen and seen[0]["response"]["body_raw"] == body.decode()
+    assert "truncated" not in str(exc_info.value)
 
 
 async def test_usage_with_bad_types_is_ignored():
