@@ -37,10 +37,11 @@ def _stream_client(
     api: str = "openai",
 ) -> LLMClient:
     """Client wired to a canned SSE body — lets a test cut the stream short."""
-    client = LLMClient("http://stub/v1", timeout=timeout, api=api)
-    client._client = httpx.AsyncClient(
-        base_url="http://stub/v1",
-        transport=httpx.MockTransport(
+    return LLMClient(
+        "http://stub/v1",
+        timeout=timeout,
+        api=api,
+        http_transport=httpx.MockTransport(
             lambda request: httpx.Response(
                 status,
                 stream=_CannedStream(*chunks, delay=delay, tail_delay=tail_delay),
@@ -48,7 +49,6 @@ def _stream_client(
             )
         ),
     )
-    return client
 
 
 async def test_chat_non_stream(mock_server):
@@ -89,11 +89,8 @@ async def test_chat_custom_headers():
         "http://stub/v1",
         "tok",
         headers={"x-litellm-enable-message-redaction": "true"},
+        http_transport=httpx.MockTransport(handler),
     )
-    # Keep the client _get_client() built (it owns the header setup) and swap
-    # only the transport, so the request goes through the real header path.
-    http = await client._get_client()
-    http._transport = httpx.MockTransport(handler)  # type: ignore[attr-defined]
     try:
         res = await client.chat("m", [{"role": "user", "content": "hi"}])
     finally:
@@ -542,9 +539,8 @@ async def test_anthropic_wire_shape():
             },
         )
 
-    client = LLMClient("http://stub/v1", "tok", api="anthropic")
-    client._client = httpx.AsyncClient(
-        base_url="http://stub/v1", transport=httpx.MockTransport(handler)
+    client = LLMClient(
+        "http://stub/v1", "tok", api="anthropic", http_transport=httpx.MockTransport(handler)
     )
     async with client:
         res = await client.chat("m", [{"role": "user", "content": "hi"}], max_tokens=8)
@@ -575,9 +571,8 @@ async def test_anthropic_usage_sums_cache_buckets():
             },
         )
 
-    client = LLMClient("http://stub/v1", "tok", api="anthropic")
-    client._client = httpx.AsyncClient(
-        base_url="http://stub/v1", transport=httpx.MockTransport(handler)
+    client = LLMClient(
+        "http://stub/v1", "tok", api="anthropic", http_transport=httpx.MockTransport(handler)
     )
     async with client:
         res = await client.chat("m", [{"role": "user", "content": "hi"}], max_tokens=8)
@@ -636,9 +631,8 @@ async def test_anthropic_tool_continuation_shape():
             json={"content": [{"type": "text", "text": "ok"}], "stop_reason": "end_turn"},
         )
 
-    client = LLMClient("http://stub/v1", "tok", api="anthropic")
-    client._client = httpx.AsyncClient(
-        base_url="http://stub/v1", transport=httpx.MockTransport(handler)
+    client = LLMClient(
+        "http://stub/v1", "tok", api="anthropic", http_transport=httpx.MockTransport(handler)
     )
     async with client:
         await client.chat(
@@ -765,9 +759,8 @@ async def test_responses_wire_shape():
             },
         )
 
-    client = LLMClient("http://stub/v1", "tok", api="responses")
-    client._client = httpx.AsyncClient(
-        base_url="http://stub/v1", transport=httpx.MockTransport(handler)
+    client = LLMClient(
+        "http://stub/v1", "tok", api="responses", http_transport=httpx.MockTransport(handler)
     )
     async with client:
         res = await client.chat(
@@ -805,9 +798,8 @@ async def test_responses_tool_continuation_shape():
             },
         )
 
-    client = LLMClient("http://stub/v1", "tok", api="responses")
-    client._client = httpx.AsyncClient(
-        base_url="http://stub/v1", transport=httpx.MockTransport(handler)
+    client = LLMClient(
+        "http://stub/v1", "tok", api="responses", http_transport=httpx.MockTransport(handler)
     )
     async with client:
         await client.chat(

@@ -1,0 +1,344 @@
+"""OpenAI Responses request translation and response handling."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+from typing import Any
+
+import httpx
+
+from llmping.models import ChatResult, RequestError, ToolCall, Usage, int_or_none
+from llmping.sse import parse_data_line
+from llmping.transport import HttpTransport
+
+
+def _responses_request(payload: dict[str, Any]) -> dict[str, Any]:
+    """Translate the internal OpenAI-chat-shaped payload to the Responses API.
+
+    `messages` become `input` items: user strings, assistant function_call
+    items, and function_call_output items. The system prompt becomes
+    `instructions`; max_tokens becomes max_output_tokens. `store: false` is
+    the default so a probe does not leave conversations on the server.
+    """
+    items: list[dict[str, Any]] = []
+    system_parts: list[str] = []
+    for message in payload.get("messages") or []:
+        role = message.get("role")
+        content = message.get("content")
+        if role == "system":
+            if content:
+                system_parts.append(str(content))
+            continue
+        if role == "tool":
+            items.append(
+                {
+                    "type": "function_call_output",
+                    "call_id": message.get("tool_call_id") or "",
+                    "output": content if isinstance(content, str) else json.dumps(content),
+                }
+            )
+            continue
+        if role == "assistant":
+            if content:
+                items.append(
+                    {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": content}],
+                    }
+                )
+            for call in message.get("tool_calls") or []:
+                fn = call.get("function") or {}
+                items.append(
+                    {
+                        "type": "function_call",
+                        "call_id": call.get("id") or f"call_{len(items)}",
+                        "name": fn.get("name") or "",
+                        "arguments": fn.get("arguments") or "{}",
+                    }
+                )
+        else:
+            items.append(
+                {"role": "user", "content": content if isinstance(content, str) else content or ""}
+            )
+
+    request: dict[str, Any] = {
+        "model": payload["model"],
+        "input": items,
+        "max_output_tokens": payload.get("max_tokens")
+        or payload.get("max_completion_tokens")
+        or 4096,
+        "stream": bool(payload.get("stream")),
+        "store": bool(payload.get("store", False)),
+    }
+    if system_parts:
+        request["instructions"] = "\n\n".join(system_parts)
+    tools = payload.get("tools")
+    if tools is not None:
+        request["tools"] = [
+            {
+                "type": "function",
+                "name": (tool.get("function") or {}).get("name") or "",
+                "description": (tool.get("function") or {}).get("description") or "",
+                "parameters": (tool.get("function") or {}).get("parameters")
+                or {"type": "object", "properties": {}},
+                "strict": False,
+            }
+            for tool in tools
+        ]
+    choice = payload.get("tool_choice")
+    if choice is not None:
+        if choice in ("auto", "none", "required"):
+            request["tool_choice"] = choice
+        elif isinstance(choice, dict) and choice.get("type") == "function":
+            request["tool_choice"] = {
+                "type": "function",
+                "name": (choice.get("function") or {}).get("name") or "",
+            }
+    for key in ("temperature", "top_p", "reasoning", "text", "metadata", "parallel_tool_calls"):
+        if payload.get(key) is not None:
+            request[key] = payload[key]
+    # reasoning_effort is the chat-completions spelling; the Responses API
+    # nests it as reasoning.effort (merging any other reasoning options).
+    effort = payload.get("reasoning_effort")
+    if effort is not None:
+        existing = request.get("reasoning")
+        request["reasoning"] = (
+            {**existing, "effort": effort} if isinstance(existing, dict) else {"effort": effort}
+        )
+    chat_only = {
+        "model",
+        "messages",
+        "stream",
+        "max_tokens",
+        "max_completion_tokens",
+        "tools",
+        "tool_choice",
+        "temperature",
+        "reasoning_effort",
+        "seed",
+        "stop",
+        "response_format",
+        "stream_options",
+    }
+    for key, value in payload.items():
+        if key not in chat_only and key not in request and value is not None:
+            request[key] = value
+    return request
+
+
+def _responses_arguments(value: Any) -> str:
+    return value if isinstance(value, str) else json.dumps(value or {})
+
+
+def _merge_responses_usage(result: ChatResult, raw: Any) -> None:
+    if not isinstance(raw, dict):
+        return
+    details = raw.get("input_tokens_details")
+    cached = details.get("cached_tokens") if isinstance(details, dict) else None
+    usage = result.usage or Usage()
+    completion = int_or_none(raw.get("output_tokens"))
+    prompt = int_or_none(raw.get("input_tokens"))
+    cached_count = int_or_none(cached)
+    if completion is not None:
+        usage.completion_tokens = completion
+    if prompt is not None:
+        usage.prompt_tokens = prompt
+    if cached_count is not None:
+        usage.cached_tokens = cached_count
+    result.usage = usage
+    result.usage_source = "server"
+
+
+def _parse_responses_output(result: ChatResult, output: Any) -> None:
+    for item in output or []:
+        if not isinstance(item, dict):
+            continue
+        kind = item.get("type")
+        if kind == "message":
+            for part in item.get("content") or []:
+                if isinstance(part, dict) and part.get("type") == "output_text":
+                    result.content += part.get("text") or ""
+        elif kind == "function_call":
+            result.tool_calls.append(
+                ToolCall(
+                    id=item.get("call_id") or item.get("id"),
+                    name=item.get("name") or "",
+                    arguments=_responses_arguments(item.get("arguments")),
+                )
+            )
+        elif kind == "reasoning":
+            result.reasoning_channel = True
+            for part in item.get("summary") or []:
+                if isinstance(part, dict) and part.get("type") == "summary_text":
+                    result.reasoning_content += part.get("text") or ""
+            for part in item.get("content") or []:
+                if isinstance(part, dict) and part.get("type") == "reasoning_text":
+                    result.reasoning_content += part.get("text") or ""
+
+
+async def chat(payload: dict, transport: HttpTransport) -> ChatResult:
+    request = _responses_request(payload)
+    if request["stream"]:
+        return await chat_stream(request, transport)
+    return await chat_plain(request, transport)
+
+
+async def chat_plain(request: dict, transport: HttpTransport) -> ChatResult:
+    t0 = time.perf_counter()
+    resp = await transport._request("POST", "/responses", request)
+    data = transport._decode_json(resp, "/responses", request)
+    transport._record_exchange(
+        "/responses", request, resp.status_code, dict(resp.headers), resp.text, decoded=data
+    )
+    result = ChatResult(usage_source="none")
+    result.e2e_ms = (time.perf_counter() - t0) * 1000
+    _merge_responses_usage(result, data.get("usage"))
+    _parse_responses_output(result, data.get("output") or [])
+    result.finish_reason = data.get("status")
+    return result
+
+
+async def chat_stream(request: dict, transport: HttpTransport) -> ChatResult:
+    result = ChatResult(streamed=True)
+    first_token_t: float | None = None
+    t0 = time.perf_counter()
+    http = await transport._get_client()
+    raw_lines: list[str] = []
+    frames: list[Any] = []
+    status = 200
+    resp_headers: dict[str, str] = {}
+    saw_done = False
+    malformed = False
+    stream_error: str | None = None
+    try:
+        async with (
+            asyncio.timeout(transport.timeout),
+            http.stream("POST", "/responses", json=request) as resp,
+        ):
+            status = resp.status_code
+            resp_headers = dict(resp.headers)
+            if resp.status_code >= 400:
+                body = await transport._error_body(resp)
+                transport._record_exchange("/responses", request, status, resp_headers, body)
+                raise RequestError(f"HTTP {resp.status_code}: {body}", status=resp.status_code)
+            async for line in resp.aiter_lines():
+                if transport._dump is not None:
+                    raw_lines.append(line)
+                now = time.perf_counter()
+                frame = parse_data_line(line)
+                if frame is None:
+                    continue
+                data_str = frame.text
+                if data_str == "[DONE]":  # tolerated; not part of the API
+                    saw_done = True
+                    break
+                event = frame.value
+                if frame.malformed:
+                    malformed = True
+                    if transport._dump is not None:
+                        frames.append(event)
+                    continue
+                if transport._dump is not None:
+                    frames.append(event)
+                kind = event.get("type")
+                if kind == "response.output_item.added":
+                    item = event.get("item") or {}
+                    if item.get("type") == "reasoning":
+                        result.reasoning_channel = True
+                    if first_token_t is None:
+                        first_token_t = now
+                elif kind in ("response.output_text.delta", "response.refusal.delta"):
+                    result.content += event.get("delta") or ""
+                    if first_token_t is None:
+                        first_token_t = now
+                elif kind in (
+                    "response.reasoning_summary_text.delta",
+                    "response.reasoning_text.delta",
+                ):
+                    result.reasoning_content += event.get("delta") or ""
+                    result.reasoning_channel = True
+                    if first_token_t is None:
+                        first_token_t = now
+                elif kind == "response.function_call_arguments.delta":
+                    if first_token_t is None:
+                        first_token_t = now
+                elif kind == "response.output_item.done":
+                    item = event.get("item") or {}
+                    if item.get("type") == "function_call":
+                        result.tool_calls.append(
+                            ToolCall(
+                                id=item.get("call_id") or item.get("id"),
+                                name=item.get("name") or "",
+                                arguments=_responses_arguments(item.get("arguments")),
+                            )
+                        )
+                elif kind in (
+                    "response.completed",
+                    "response.incomplete",
+                    "response.failed",
+                ):
+                    saw_done = True
+                    response = event.get("response") or {}
+                    _merge_responses_usage(result, response.get("usage"))
+                    if response.get("status"):
+                        result.finish_reason = response["status"]
+                    if kind == "response.failed":
+                        err = response.get("error") or {}
+                        stream_error = err.get("message") or "responses stream failed"
+                    # The completed response carries the full output. Fill
+                    # any gap a stream that only sent item/done events left,
+                    # without duplicating text that already arrived as deltas.
+                    fallback = ChatResult()
+                    _parse_responses_output(fallback, response.get("output") or [])
+                    if not result.content:
+                        result.content = fallback.content
+                    if not result.reasoning_content:
+                        result.reasoning_content = fallback.reasoning_content
+                    if not result.tool_calls:
+                        result.tool_calls = fallback.tool_calls
+                    result.reasoning_channel = (
+                        result.reasoning_channel or fallback.reasoning_channel
+                    )
+                elif kind == "error":
+                    err = event.get("error") or {}
+                    stream_error = err.get("message") or "responses stream error"
+                    break
+        end_t = time.perf_counter()
+        transport._record_exchange(
+            "/responses", request, status, resp_headers, "\n".join(raw_lines), decoded=frames
+        )
+        if malformed:
+            raise RequestError("malformed SSE data frame")
+        if stream_error is not None:
+            raise RequestError(stream_error)
+        if not saw_done:
+            raise RequestError("stream ended without response.completed")
+    except (httpx.TimeoutException, TimeoutError) as e:
+        transport._record_exchange(
+            "/responses",
+            request,
+            status,
+            resp_headers,
+            "\n".join(raw_lines),
+            decoded=frames,
+            note=f"timeout after {transport.timeout}s",
+        )
+        raise RequestError(f"timeout after {transport.timeout}s") from e
+    except httpx.HTTPError as e:
+        transport._record_exchange(
+            "/responses",
+            request,
+            status,
+            resp_headers,
+            "\n".join(raw_lines),
+            decoded=frames,
+            note=f"{type(e).__name__}: {e}",
+        )
+        raise RequestError(f"{type(e).__name__}: {e}") from e
+
+    result.ttft_ms = (first_token_t - t0) * 1000 if first_token_t is not None else None
+    result.e2e_ms = (end_t - t0) * 1000
+    return result

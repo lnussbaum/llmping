@@ -7,18 +7,26 @@ actually wired and the conventions to keep.
 
 ## Layout (the non-obvious parts)
 
-- src-layout package (`src/llmping/`, 8 modules); CLI entrypoint
-  `llmping.cli:main` (typer app) — **single command, no subcommand**
+- src-layout package (`src/llmping/`); CLI entrypoint `llmping.cli:main`
+  (typer app) — **single command, no subcommand**
   (`invoke_without_command` callback; the app *is* the command).
+- `client.py` is the stable public `LLMClient` façade. `transport.py` owns
+  httpx/auth/deadlines/exchange recording, `models.py` the shared result
+  types, `sse.py` shared data-line decoding, and `dialects/` the three wire
+  implementations. `LLMClient(..., http_transport=...)` is the test seam;
+  existing `llmping.client` type imports remain valid.
 - `tests/mockserver/` is the testing backbone: tests hit it as a *real* HTTP
   server (uvicorn in a thread, see `tests/conftest.py`), on an ephemeral
   port. It must stay deterministic and GPU-free. It lives in `tests/`, not
   `src/`, because the test suite is its only consumer — it is **not** shipped
-  in the installed package.
+  in the installed package. `behavior.py` plans model turns independently of
+  wire encoding; `app.py`/`common.py` hold ASGI plumbing, `config.py` the
+  presets, and `openai_chat.py`/`anthropic.py`/`responses.py` the codecs.
 - `runs/` holds `--dump-traffic` output and is gitignored.
-- `rundir.py` holds run-dir creation and `TrafficDump`
-  (+ `redact_headers`). No manifest/report files are written —
-  the JSON report is stdout-only.
+- `rundir.py` holds run-dir creation and `TrafficDump`; `recording.py` owns
+  header redaction (`rundir.redact_headers` remains a compatibility
+  re-export). No manifest/report files are written — the JSON report is
+  stdout-only.
 
 ## Config — one file
 

@@ -8,10 +8,11 @@ the JSON report goes to stdout under `--format json`.
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, TextIO
+
+from llmping.recording import redact_headers as redact_headers
 
 
 def now_iso() -> str:
@@ -58,23 +59,6 @@ class RunDir:
 def _escape_name(name: str) -> str:
     """Make a run-dir name safe: path separators (and NUL) become `_`."""
     return name.replace("/", "_").replace("\\", "_").replace("\0", "_")
-
-
-_SENSITIVE_HEADERS = {
-    "authorization",
-    "x-api-key",
-    "api-key",
-    "proxy-authorization",
-    "cookie",
-    "set-cookie",
-    "proxy-authenticate",
-    "www-authenticate",
-}
-
-
-def redact_headers(headers: Mapping[str, str]) -> dict[str, str]:
-    """Mask credential-bearing header values for the HTTP dump."""
-    return {k: ("***" if k.lower() in _SENSITIVE_HEADERS else v) for k, v in headers.items()}
 
 
 class TrafficDump:
