@@ -81,7 +81,11 @@ def _responses_request(payload: dict[str, Any]) -> dict[str, Any]:
     tools = payload.get("tools")
     if tools is not None:
         request["tools"] = [
-            {
+            # Already-native Responses tools pass through unchanged; only
+            # OpenAI-chat function wrappers need translation.
+            tool
+            if "function" not in tool
+            else {
                 "type": "function",
                 "name": (tool.get("function") or {}).get("name") or "",
                 "description": (tool.get("function") or {}).get("description") or "",
