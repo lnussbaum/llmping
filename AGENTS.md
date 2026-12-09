@@ -12,8 +12,8 @@ actually wired and the conventions to keep.
   (`invoke_without_command` callback; the app *is* the command).
 - `client.py` is the stable public `LLMClient` façade. `transport.py` owns
   httpx/auth/deadlines/exchange recording, `models.py` the shared result
-  types, `headers.py` case-insensitive header merging, `sse.py` shared
-  data-line decoding, and `dialects/` the three wire implementations.
+  types, `headers.py` case-insensitive header merging, `sse.py` shared SSE
+  event reassembly, and `dialects/` the three wire implementations.
   `LLMClient(..., http_transport=...)` is the test seam; existing
   `llmping.client` type imports remain valid.
 - `tests/mockserver/` is the testing backbone: tests hit it as a *real* HTTP
@@ -163,8 +163,13 @@ entirely on the command line.
   `RequestError` with a `status`. `--timeout` is a **total deadline per
   request** (default 60 s, streamed body included), not a per-read
   inactivity gap; connect is capped at 10 s.
-- Streaming parses SSE; `usage_source` is `"server"` vs `"none"` — a cheap
-  way to tell real servers (which honour `include_usage`) from wrappers.
+- Streaming reassembles complete SSE events (multiple `data:` lines joined
+  at the blank-line boundary). Responses `failed` and `incomplete` envelopes
+  are losses in plain and streaming modes, and `[DONE]` alone is not a
+  Responses terminal event; Anthropic requires `message_stop` even after a
+  `stop_reason`. TTFT starts only on payload-bearing output, not empty
+  lifecycle/signature events. `usage_source` is `"server"` vs `"none"` — a
+  cheap way to tell real servers (which honour `include_usage`) from wrappers.
   Ping's `tokens=N` comes from the server usage block; a server that sends
   no usage block reports no token count (the live line omits `tokens=` — a
   chunk count is not a token count).

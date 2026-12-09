@@ -277,28 +277,38 @@ async def chat_stream(request: dict, transport: HttpTransport) -> ChatResult:
                     blocks[index] = state
                     if btype in ("thinking", "redacted_thinking"):
                         result.reasoning_channel = True
-                    if first_token_t is None:
+                    has_output = (
+                        (btype == "tool_use" and bool(block.get("name") or block.get("id")))
+                        or (btype == "text" and bool(block.get("text")))
+                        or (btype == "thinking" and bool(block.get("thinking")))
+                        or (btype == "redacted_thinking" and bool(block.get("data")))
+                    )
+                    if has_output and first_token_t is None:
                         first_token_t = now
                 elif kind == "content_block_delta":
                     index = event.get("index", 0)
                     delta = event.get("delta") or {}
                     dtype = delta.get("type")
                     state = blocks.setdefault(index, {"type": "text"})
+                    has_output = False
                     if dtype == "text_delta":
                         text = delta.get("text") or ""
                         state["text"] = state.get("text", "") + text
                         result.content += text
+                        has_output = bool(text)
                     elif dtype == "thinking_delta":
                         text = delta.get("thinking") or ""
                         state["thinking"] = state.get("thinking", "") + text
                         result.reasoning_content += text
                         result.reasoning_channel = True
+                        has_output = bool(text)
                     elif dtype == "signature_delta":
                         state["signature"] = delta.get("signature")
                     elif dtype == "input_json_delta":
                         partial = delta.get("partial_json") or ""
                         state["args"] = state.get("args", "") + partial
-                    if first_token_t is None:
+                        has_output = bool(partial)
+                    if has_output and first_token_t is None:
                         first_token_t = now
                 elif kind == "content_block_stop":
                     index = event.get("index", 0)

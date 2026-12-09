@@ -154,7 +154,10 @@ async def chat_stream(payload: dict, transport: HttpTransport) -> ChatResult:
                             acc["name"] = fn["name"]
                         if fn.get("arguments"):
                             acc["args"].append(fn["arguments"])
-                        if first_token_t is None:
+                        has_tool_payload = bool(
+                            tc.get("id") or fn.get("name") or fn.get("arguments")
+                        )
+                        if has_tool_payload and first_token_t is None:
                             first_token_t = now
         end_t = time.perf_counter()
         transport._record_exchange(

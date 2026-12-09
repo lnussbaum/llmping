@@ -161,6 +161,17 @@ def _merge_responses_usage(result: ChatResult, raw: Any) -> None:
     result.usage_source = "server"
 
 
+def _responses_item_has_output(item: Any) -> bool:
+    """Whether an output item already carries user/model-produced payload."""
+    if isinstance(item, dict) and item.get("type") == "function_call":
+        return bool(
+            item.get("call_id") or item.get("id") or item.get("name") or item.get("arguments")
+        )
+    candidate = ChatResult()
+    _parse_responses_output(candidate, [item])
+    return bool(candidate.content or candidate.reasoning_content)
+
+
 def _parse_responses_output(result: ChatResult, output: Any) -> None:
     for item in output or []:
         if not isinstance(item, dict):
@@ -275,22 +286,24 @@ async def chat_stream(request: dict, transport: HttpTransport) -> ChatResult:
                     item = event.get("item") or {}
                     if item.get("type") == "reasoning":
                         result.reasoning_channel = True
-                    if first_token_t is None:
+                    if first_token_t is None and _responses_item_has_output(item):
                         first_token_t = now
                 elif kind in ("response.output_text.delta", "response.refusal.delta"):
-                    result.content += event.get("delta") or ""
-                    if first_token_t is None:
+                    delta = event.get("delta") or ""
+                    result.content += delta
+                    if delta and first_token_t is None:
                         first_token_t = now
                 elif kind in (
                     "response.reasoning_summary_text.delta",
                     "response.reasoning_text.delta",
                 ):
-                    result.reasoning_content += event.get("delta") or ""
+                    delta = event.get("delta") or ""
+                    result.reasoning_content += delta
                     result.reasoning_channel = True
-                    if first_token_t is None:
+                    if delta and first_token_t is None:
                         first_token_t = now
                 elif kind == "response.function_call_arguments.delta":
-                    if first_token_t is None:
+                    if event.get("delta") and first_token_t is None:
                         first_token_t = now
                 elif kind == "response.output_item.done":
                     item = event.get("item") or {}
@@ -302,6 +315,8 @@ async def chat_stream(request: dict, transport: HttpTransport) -> ChatResult:
                                 arguments=_responses_arguments(item.get("arguments")),
                             )
                         )
+                    if first_token_t is None and _responses_item_has_output(item):
+                        first_token_t = now
                 elif kind in (
                     "response.completed",
                     "response.incomplete",

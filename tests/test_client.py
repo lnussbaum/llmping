@@ -296,6 +296,126 @@ async def test_stream_e2e_includes_stream_tail(api):
     assert res.e2e_ms is not None and res.e2e_ms >= 150
 
 
+_MULTILINE_CHUNKS = {
+    "openai": [
+        b'data: {"choices":[\n',
+        b'data: {"delta":{"content":"pong"},"finish_reason":"stop"}]}\n\n',
+    ],
+    "anthropic": [
+        b'data: {"type":"content_block_delta",\n',
+        b'data: "index":0,"delta":{"type":"text_delta","text":"pong"}}\n\n',
+        b'data: {"type":"message_stop"}\n\n',
+    ],
+    "responses": [
+        b'data: {"type":"response.output_text.delta",\n',
+        b'data: "delta":"pong"}\n\n',
+        b'data: {"type":"response.completed","response":{"status":"completed","output":[]}}\n\n',
+    ],
+}
+
+
+@pytest.mark.parametrize("api", ["openai", "anthropic", "responses"])
+async def test_multiline_sse_events_are_valid(api):
+    # SSE data fields accumulate until a blank line and join with newlines;
+    # they are not independent JSON documents.
+    async with _stream_client(*_MULTILINE_CHUNKS[api], api=api) as c:
+        res = await c.chat("m", [{"role": "user", "content": "hi"}], stream=True)
+    assert res.content == "pong"
+
+
+def test_sse_decoder_flushes_final_event_at_eof():
+    from llmping.sse import SSEDecoder
+
+    decoder = SSEDecoder()
+    assert decoder.feed_line('data: {"complete": true}') is None
+    event = decoder.finish()
+    assert event is not None
+    assert event.value == {"complete": True}
+    assert not event.malformed
+
+
+async def test_responses_terminal_event_without_trailing_blank_line():
+    # Exercise iter_events' EOF flush, not just SSEDecoder.finish() directly.
+    chunk = (
+        b'data: {"type":"response.completed","response":{"status":"completed",'
+        b'"output":[{"type":"message","role":"assistant",'
+        b'"content":[{"type":"output_text","text":"pong"}]}]}}'
+    )
+    async with _stream_client(chunk, api="responses") as c:
+        res = await c.chat("m", [{"role": "user", "content": "hi"}], stream=True)
+    assert res.content == "pong"
+    assert res.finish_reason == "completed"
+
+
+async def test_responses_ttft_waits_for_payload_delta():
+    chunks = (
+        b'data: {"type":"response.output_item.added","output_index":0,'
+        b'"item":{"type":"message","id":"m","role":"assistant","content":[]}}\n\n',
+        b'data: {"type":"response.output_text.delta","delta":"pong"}\n\n'
+        b'data: {"type":"response.completed","response":{"status":"completed",'
+        b'"output":[]}}\n\n',
+    )
+    async with _stream_client(*chunks, api="responses", delay=0.12) as c:
+        res = await c.chat("m", [{"role": "user", "content": "hi"}], stream=True)
+    assert res.content == "pong"
+    # Two 120 ms chunks: the empty item starts first, actual text arrives
+    # second. Lifecycle-only arrival must not count as the first token.
+    assert res.ttft_ms is not None and res.ttft_ms >= 180
+
+
+async def test_openai_ttft_ignores_empty_tool_placeholder():
+    chunk = (
+        b'data: {"choices":[{"delta":{"tool_calls":['
+        b'{"index":0,"function":{"arguments":""}}]},"finish_reason":"stop"}]}\n\n'
+    )
+    async with _stream_client(chunk) as c:
+        res = await c.chat("m", [{"role": "user", "content": "hi"}], stream=True)
+    assert res.ttft_ms is None
+
+
+async def test_responses_ttft_ignores_empty_tool_placeholder():
+    chunks = (
+        b'data: {"type":"response.output_item.added","output_index":0,'
+        b'"item":{"type":"function_call","id":"","call_id":"",'
+        b'"name":"","arguments":""}}\n\n',
+        b'data: {"type":"response.completed","response":{"status":"completed","output":[]}}\n\n',
+    )
+    async with _stream_client(*chunks, api="responses") as c:
+        res = await c.chat("m", [{"role": "user", "content": "hi"}], stream=True)
+    assert res.ttft_ms is None
+
+
+async def test_anthropic_ttft_ignores_empty_start_and_signature():
+    chunks = (
+        b'data: {"type":"content_block_start","index":0,'
+        b'"content_block":{"type":"thinking","thinking":"","signature":""}}\n\n',
+        b'data: {"type":"content_block_delta","index":0,'
+        b'"delta":{"type":"signature_delta","signature":"sig"}}\n\n',
+        b'data: {"type":"content_block_delta","index":0,'
+        b'"delta":{"type":"thinking_delta","thinking":"thinking"}}\n\n'
+        b'data: {"type":"message_stop"}\n\n',
+    )
+    async with _stream_client(*chunks, api="anthropic", delay=0.1) as c:
+        res = await c.chat("m", [{"role": "user", "content": "hi"}], stream=True)
+    assert res.reasoning_content == "thinking"
+    # Only the third 100 ms chunk carries output; neither the empty block
+    # start nor its signature is a content/reasoning/tool token.
+    assert res.ttft_ms is not None and res.ttft_ms >= 250
+
+
+async def test_anthropic_ttft_counts_redacted_thinking_payload():
+    chunks = (
+        b'data: {"type":"content_block_start","index":0,'
+        b'"content_block":{"type":"redacted_thinking","data":"encrypted"}}\n\n'
+        b'data: {"type":"content_block_stop","index":0}\n\n'
+        b'data: {"type":"message_stop"}\n\n',
+    )
+    async with _stream_client(*chunks, api="anthropic") as c:
+        res = await c.chat("m", [{"role": "user", "content": "hi"}], stream=True)
+    assert res.reasoning_channel
+    assert res.ttft_ms is not None
+
+
 async def test_timeout_is_a_total_deadline():
     # Each gap stays below the per-read timeout, but the two chunks together
     # exceed the total deadline: a trickle must not keep the request alive.
@@ -551,6 +671,18 @@ async def test_anthropic_stream_without_message_stop_is_a_loss():
             await c.chat("m", [{"role": "user", "content": "hi"}], stream=True)
 
 
+async def test_anthropic_stop_reason_without_message_stop_is_a_loss():
+    chunk = (
+        b'data: {"type":"content_block_delta","index":0,'
+        b'"delta":{"type":"text_delta","text":"pong"}}\n\n'
+        b'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},'
+        b'"usage":{"output_tokens":1}}\n\n'
+    )
+    async with _stream_client(chunk, api="anthropic") as c:
+        with pytest.raises(RequestError, match="message_stop"):
+            await c.chat("m", [{"role": "user", "content": "hi"}], stream=True)
+
+
 async def test_anthropic_models_list(mock_server):
     async with LLMClient(mock_server.base_url, "tok", api="anthropic") as c:
         names = await c.models()
@@ -763,6 +895,59 @@ async def test_responses_stream_without_completed_is_a_loss():
     )
     async with _stream_client(chunk, api="responses") as c:
         with pytest.raises(RequestError, match="response.completed"):
+            await c.chat("m", [{"role": "user", "content": "hi"}], stream=True)
+
+
+async def test_responses_done_without_terminal_event_is_a_loss():
+    chunks = (
+        b'data: {"type":"response.output_text.delta","delta":"partial"}\n\n',
+        b"data: [DONE]\n\n",
+    )
+    async with _stream_client(*chunks, api="responses") as c:
+        with pytest.raises(RequestError, match="response.completed"):
+            await c.chat("m", [{"role": "user", "content": "hi"}], stream=True)
+
+
+async def test_responses_done_after_completed_is_tolerated():
+    chunks = (
+        b'data: {"type":"response.completed","response":{"status":"completed",'
+        b'"output":[{"type":"message","role":"assistant",'
+        b'"content":[{"type":"output_text","text":"pong"}]}]}}\n\n',
+        b"data: [DONE]\n\n",
+    )
+    async with _stream_client(*chunks, api="responses") as c:
+        res = await c.chat("m", [{"role": "user", "content": "hi"}], stream=True)
+    assert res.content == "pong"
+
+
+async def test_responses_plain_incomplete_is_an_error():
+    body = json.dumps(
+        {
+            "object": "response",
+            "status": "incomplete",
+            "incomplete_details": {"reason": "max_output_tokens"},
+            "output": [
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "partial"}],
+                }
+            ],
+        }
+    ).encode()
+    async with _stream_client(body, api="responses") as c:
+        with pytest.raises(RequestError, match="max_output_tokens"):
+            await c.chat("m", [{"role": "user", "content": "hi"}])
+
+
+async def test_responses_stream_incomplete_is_an_error():
+    chunks = (
+        b'data: {"type":"response.output_text.delta","delta":"partial"}\n\n',
+        b'data: {"type":"response.incomplete","response":{"status":"incomplete",'
+        b'"incomplete_details":{"reason":"max_output_tokens"},"output":[]}}\n\n',
+    )
+    async with _stream_client(*chunks, api="responses") as c:
+        with pytest.raises(RequestError, match="max_output_tokens"):
             await c.chat("m", [{"role": "user", "content": "hi"}], stream=True)
 
 
