@@ -39,6 +39,7 @@ import concurrent.futures
 import datetime as dt
 import html
 import json
+import math
 import os
 import pathlib
 import re
@@ -60,23 +61,103 @@ DEFAULT_SITE = HERE.parent / "site"
 # --------------------------------------------------------------------- shared
 
 
+_TARGET_KEYS = {
+    "name",
+    "provider",
+    "model",
+    "scenario",
+    "count",
+    "interval",
+    "timeout",
+    "extra_body",
+    "group",
+    "api",
+    "reasoning_effort",
+    "pad",
+    "nonce",
+    # Probe-level deadline controls; these are not llmping CLI options.
+    "max_turns",
+    "overall_timeout",
+}
+_SCENARIO_MAX_TURNS = {"pingpong": 1, "agentic-basic": 6, "agentic": 8}
+
+
+def _int_value(target: dict[str, Any], key: str, default: int, minimum: int) -> int:
+    raw = target.get(key, default)
+    if isinstance(raw, bool):
+        raise ValueError(f"{key} must be an integer >= {minimum}")
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        raise ValueError(f"{key} must be a finite integer >= {minimum}") from None
+    if isinstance(raw, float) and not raw.is_integer():
+        raise ValueError(f"{key} must be an integer >= {minimum}")
+    if value < minimum:
+        raise ValueError(f"{key} must be an integer >= {minimum}")
+    return value
+
+
+def _float_value(target: dict[str, Any], key: str, default: float) -> float:
+    raw = target.get(key, default)
+    if isinstance(raw, bool):
+        raise ValueError(f"{key} must be a finite number > 0")
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        raise ValueError(f"{key} must be a finite number > 0") from None
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{key} must be a finite number > 0")
+    return value
+
+
+def _validate_target(t: Any, path: pathlib.Path) -> None:
+    if not isinstance(t, dict):
+        sys.exit(f"{path}: every target must be a mapping")
+    name = t.get("name")
+    if not isinstance(name, str) or not name.strip():
+        sys.exit(f"{path}: every target needs a non-empty 'name'")
+    unknown = sorted(set(t) - _TARGET_KEYS)
+    if unknown:
+        sys.exit(f"{path}: target {name!r} has unknown key(s): {', '.join(unknown)}")
+    for key in ("provider", "model"):
+        if not isinstance(t.get(key), str) or not t[key].strip():
+            sys.exit(f"{path}: target {name!r} needs a non-empty {key!r}")
+    try:
+        _int_value(t, "count", 1, 1)
+        _float_value(t, "interval", 1.0)
+        _float_value(t, "timeout", 60.0)
+        _int_value(t, "pad", 0, 0)
+        for key in ("scenario", "api", "reasoning_effort"):
+            if key in t and (not isinstance(t[key], str) or not t[key].strip()):
+                raise ValueError(f"{key} must be a non-empty string")
+        scenario = t.get("scenario") or "pingpong"
+        _int_value(t, "max_turns", _SCENARIO_MAX_TURNS.get(scenario, 8), 1)
+        if t.get("overall_timeout") is not None:
+            _float_value(t, "overall_timeout", 0.0)
+        if t.get("extra_body") is not None and not isinstance(t["extra_body"], dict):
+            raise ValueError("extra_body must be a mapping")
+        if t.get("nonce") is not None and not isinstance(t["nonce"], bool):
+            raise ValueError("nonce must be a boolean")
+    except ValueError as e:
+        sys.exit(f"{path}: target {name!r}: {e}")
+
+
 def _load_targets(path: pathlib.Path, include: list[str] | None) -> list[dict[str, Any]]:
     if not path.is_file():
         sys.exit(f"probes file not found: {path} (see scripts/README.md)")
     raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    if not isinstance(raw, dict):
+        sys.exit(f"{path}: probes file must contain a 'targets:' list")
     targets = raw.get("targets") or []
-    if not targets:
+    if not isinstance(targets, list) or not targets:
         sys.exit(f"{path}: no 'targets:' entries")
     seen: set[str] = set()
     for t in targets:
-        name = t.get("name")
-        if not name:
-            sys.exit(f"{path}: every target needs a 'name'")
+        _validate_target(t, path)
+        name = t["name"]
         if name in seen:
             sys.exit(f"{path}: duplicate target name {name!r}")
         seen.add(name)
-        if not t.get("provider") or not t.get("model"):
-            sys.exit(f"{path}: target {name!r} needs 'provider' and 'model'")
     if include:
         known = {t["name"] for t in targets}
         unknown = [n for n in include if n not in known]
@@ -127,16 +208,24 @@ def _llmping_argv(target: dict[str, Any], providers: str | None) -> list[str]:
     ]
     if providers:
         argv += ["--providers", providers]
-    if target.get("scenario"):
+    if target.get("scenario") is not None:
         argv += ["--scenario", str(target["scenario"])]
-    if target.get("count"):
+    if target.get("count") is not None:
         argv += ["--count", str(target["count"])]
-    if target.get("interval"):
+    if target.get("interval") is not None:
         argv += ["--interval", str(target["interval"])]
-    if target.get("timeout"):
+    if target.get("timeout") is not None:
         argv += ["--timeout", str(target["timeout"])]
-    if target.get("extra_body"):
+    if target.get("extra_body") is not None:
         argv += ["--extra-body", json.dumps(target["extra_body"])]
+    if target.get("api") is not None:
+        argv += ["--api", str(target["api"])]
+    if target.get("reasoning_effort") is not None:
+        argv += ["--reasoning-effort", str(target["reasoning_effort"])]
+    if target.get("pad") is not None:
+        argv += ["--pad", str(target["pad"])]
+    if target.get("nonce"):
+        argv += ["--nonce"]
     return argv
 
 
@@ -144,14 +233,20 @@ def _llmping_argv(target: dict[str, Any], providers: str | None) -> list[str]:
 
 
 def _probe_timeout(target: dict[str, Any]) -> float:
-    """Worst-case wall time for one target: count rounds × (interval +
-    per-request timeout margin) plus slack. Only a safety net — llmping
-    honors --timeout itself; this just stops a hung process from holding
-    the whole cron tick hostage."""
-    count = int(target.get("count") or 1)
-    interval = float(target.get("interval") or 1.0)
-    timeout = float(target.get("timeout") or 60.0)
-    return count * (interval + timeout) + 120.0
+    """Bounded wall time for a validated target, including every model turn.
+
+    ``overall_timeout`` is an explicit escape hatch. Otherwise budget each
+    round's interval plus max_turns request deadlines, with two minutes of
+    slack. Unknown future scenarios conservatively default to eight turns.
+    """
+    if target.get("overall_timeout") is not None:
+        return _float_value(target, "overall_timeout", 0.0)
+    count = _int_value(target, "count", 1, 1)
+    interval = _float_value(target, "interval", 1.0)
+    timeout = _float_value(target, "timeout", 60.0)
+    scenario = target.get("scenario") or "pingpong"
+    max_turns = _int_value(target, "max_turns", _SCENARIO_MAX_TURNS.get(scenario, 8), 1)
+    return count * (interval + timeout * max_turns) + 120.0
 
 
 def _extract_report(stdout: str) -> dict[str, Any] | None:

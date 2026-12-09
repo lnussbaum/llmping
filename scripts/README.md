@@ -30,7 +30,22 @@ targets:
     model: qwen-3.8-27b
     scenario: agentic-basic
     count: 3
+    api: anthropic                # optional protocol override
+    reasoning_effort: high       # optional native reasoning level
+    pad: 8000                    # optional prompt padding
+    nonce: true                  # optional cold-prefill nonce
+    max_turns: 6                 # optional outer-budget turn count (default: scenario)
+    overall_timeout: 600         # optional explicit outer deadline in seconds
 ```
+
+`api`, `reasoning_effort`, `pad`, and `nonce` are forwarded to llmping.
+Unknown target keys are rejected rather than silently ignored. Counts must be
+finite positive integers (`inf` is not schedulable by cron); intervals and
+timeouts must be finite and positive. The outer safety deadline accounts for
+each model turn: defaults are one turn for `pingpong`, six for
+`agentic-basic`, eight for `agentic`, and eight for unknown scenarios.
+`max_turns` adjusts that budget without changing the scenario itself;
+`overall_timeout` replaces the calculated budget entirely.
 
 Endpoints/auth stay in llmping's own `providers.yaml` (discovered by the
 llmping subprocess: `--providers` → `$LLMPING_PROVIDERS` → `./providers.yaml`
