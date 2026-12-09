@@ -341,11 +341,13 @@ async def chat_stream(request: dict, transport: HttpTransport) -> ChatResult:
                     # The completed response carries the full output. Fill
                     # any gap a stream that only sent item/done events left,
                     # without duplicating text that already arrived as deltas.
+                    output = response.get("output") or []
                     fallback = ChatResult()
-                    _parse_responses_output(fallback, response.get("output") or [])
-                    if first_token_t is None and (
-                        fallback.content or fallback.reasoning_content or fallback.tool_calls
-                    ):
+                    _parse_responses_output(fallback, output)
+                    has_output = bool(fallback.content or fallback.reasoning_content) or any(
+                        _responses_item_has_output(item) for item in output
+                    )
+                    if first_token_t is None and has_output:
                         first_token_t = now
                     if not result.content:
                         result.content = fallback.content

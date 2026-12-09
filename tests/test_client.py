@@ -386,6 +386,17 @@ async def test_responses_ttft_ignores_empty_tool_placeholder():
     assert res.ttft_ms is None
 
 
+async def test_responses_terminal_fallback_ignores_empty_tool_placeholder():
+    chunk = (
+        b'data: {"type":"response.completed","response":{"status":"completed",'
+        b'"output":[{"type":"function_call","id":"","call_id":"",'
+        b'"name":"","arguments":""}]}}\n\n'
+    )
+    async with _stream_client(chunk, api="responses") as c:
+        res = await c.chat("m", [{"role": "user", "content": "hi"}], stream=True)
+    assert res.ttft_ms is None
+
+
 async def test_anthropic_ttft_ignores_empty_start_and_signature():
     chunks = (
         b'data: {"type":"content_block_start","index":0,'
