@@ -215,6 +215,10 @@ async def chat_plain(request: dict, transport: HttpTransport) -> ChatResult:
         # A 200 envelope with failed status is still a failed probe, even if
         # the server included partial output before the error.
         raise RequestError(message or "responses request failed")
+    if data.get("status") == "incomplete":
+        details = data.get("incomplete_details") or {}
+        reason = details.get("reason") if isinstance(details, dict) else None
+        raise RequestError(f"responses incomplete: {reason}" if reason else "responses incomplete")
     result = ChatResult(usage_source="none")
     result.e2e_ms = (time.perf_counter() - t0) * 1000
     _merge_responses_usage(result, data.get("usage"))
@@ -232,6 +236,8 @@ async def chat_stream(request: dict, transport: HttpTransport) -> ChatResult:
     frames: list[Any] = []
     status = 200
     resp_headers: dict[str, str] = {}
+    # Only response.completed/incomplete/failed establishes completion;
+    # an OpenAI-chat-style [DONE] is merely tolerated after one of those.
     saw_done = False
     malformed = False
     stream_error: str | None = None
@@ -309,11 +315,23 @@ async def chat_stream(request: dict, transport: HttpTransport) -> ChatResult:
                     if kind == "response.failed":
                         err = response.get("error") or {}
                         stream_error = err.get("message") or "responses stream failed"
+                    elif kind == "response.incomplete":
+                        details = response.get("incomplete_details") or {}
+                        reason = details.get("reason") if isinstance(details, dict) else None
+                        stream_error = (
+                            f"responses stream incomplete: {reason}"
+                            if reason
+                            else "responses stream incomplete"
+                        )
                     # The completed response carries the full output. Fill
                     # any gap a stream that only sent item/done events left,
                     # without duplicating text that already arrived as deltas.
                     fallback = ChatResult()
                     _parse_responses_output(fallback, response.get("output") or [])
+                    if first_token_t is None and (
+                        fallback.content or fallback.reasoning_content or fallback.tool_calls
+                    ):
+                        first_token_t = now
                     if not result.content:
                         result.content = fallback.content
                     if not result.reasoning_content:
