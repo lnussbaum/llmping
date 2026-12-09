@@ -24,9 +24,10 @@ one JSONL line per run to history/YYYY-MM-DD.jsonl:
     {"ts": ..., "target": ..., "exit": ..., "report": {...}, "stderr": ...}
 
 History is append-only — nothing is ever pruned or rewritten. The report
-step rescans all of history/ (retention: forever) and writes a
-self-contained static site/ (one page per target + an index; inline SVG
-charts, no JS, no server).
+step rescans all of history/ (retention: forever) and writes a static site/
+(one page per target + an index and optional group pages). The index uses
+inline SVG sparklines and no JavaScript; target/group charts use uPlot from
+a CDN, so they need internet access. No application server is required.
 
 Exit codes (probe): 0 = every target produced a report (losses are data,
 not errors), 1 = at least one llmping invocation produced no report at all.

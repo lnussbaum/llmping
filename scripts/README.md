@@ -81,9 +81,11 @@ Each probe appends one JSONL line to `history/YYYY-MM-DD.jsonl`:
 ```
 
 Retention is forever: nothing is pruned or rewritten, and the report step
-rescans everything (a torn line never breaks it). A run that produced no
-report at all (crash, bad flag, probe-level timeout) is recorded with
-`"report": null` — the site shows it as a **down** dot.
+rescans everything (a torn line never breaks it). Currently `probe --report`
+also rebuilds the full history; run `report --days N` separately for a
+bounded window. A run that produced no report at all (crash, bad flag,
+probe-level timeout) is recorded with `"report": null` — the site shows it as
+a **down** dot.
 
 ## Site
 
@@ -95,7 +97,8 @@ and the last stderr when there was one. The per-target charts are rendered
 client-side by [uPlot](https://github.com/leeoniya/uPlot) loaded from a CDN
 (jsdelivr, pinned to 1.6.32): real time axis, grid, hover cursor — the data
 is embedded in the page as JSON, so the pages are static but need internet
-access when opened. The index (and everything else) works fully offline.
+access when opened. The index works fully offline; target and group charts
+require the CDN assets unless you vendor them.
 
 Every chart opens on the last 24 hours with `24h · 7d · 30d · all` chips
 above it — the full history stays embedded, so switching windows is instant
