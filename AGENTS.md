@@ -15,16 +15,18 @@ actually wired and the conventions to keep.
   the shared result types, `headers.py` case-insensitive header merging,
   `sse.py` shared SSE event reassembly, and `dialects/` the three wire
   implementations. Dialects retain event/terminal/usage/tool/TTFT policy;
-  transport finalizes each exchange exactly once. `LLMClient(...,
-  http_transport=...)` is the test seam; existing `llmping.client` type
-  imports remain valid.
+  a one-shot guard prevents duplicate records for successful and anticipated
+  transport outcomes (cancellation and unexpected parser exceptions are not
+  yet finalized). `LLMClient(..., http_transport=...)` is the test seam;
+  existing `llmping.client` type imports remain valid.
 - `tests/mockserver/` is the testing backbone: tests hit it as a *real* HTTP
   server (uvicorn in a thread, see `tests/conftest.py`), on an ephemeral
   port. It must stay deterministic and GPU-free. It lives in `tests/`, not
   `src/`, because the test suite is its only consumer — it is **not** shipped
-  in the installed package. `behavior.py` plans model turns independently of
-  wire encoding; `app.py`/`common.py` hold ASGI plumbing, `config.py` the
-  presets, and `openai_chat.py`/`anthropic.py`/`responses.py` the codecs.
+  in the installed package. `behavior.py` centralizes deterministic replies
+  and protocol-specific tool-turn planning; `app.py`/`common.py` hold ASGI
+  plumbing, `config.py` the presets, and `openai_chat.py`/`anthropic.py`/
+  `responses.py` the codecs.
 - `runs/` holds `--dump-traffic` output and is gitignored.
 - `rundir.py` holds run-dir creation and `TrafficDump`; `recording.py` owns
   header redaction (`rundir.redact_headers` remains a compatibility
@@ -341,7 +343,7 @@ don't depend on activation state:
 
 ```bash
 .venv/bin/pip install -e ".[dev]"     # deps (once)
-.venv/bin/python -m pytest -q           # whole suite (~40s, no GPU)
+.venv/bin/python -m pytest -q           # whole suite (no GPU)
 .venv/bin/python -m pytest tests/test_client.py::test_name -q   # one test; add -k to filter
 ```
 
