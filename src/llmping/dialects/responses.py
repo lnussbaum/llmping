@@ -159,8 +159,15 @@ def _parse_responses_output(result: ChatResult, output: Any) -> None:
         kind = item.get("type")
         if kind == "message":
             for part in item.get("content") or []:
-                if isinstance(part, dict) and part.get("type") == "output_text":
+                if not isinstance(part, dict):
+                    continue
+                if part.get("type") == "output_text":
                     result.content += part.get("text") or ""
+                elif part.get("type") == "refusal":
+                    # Match response.refusal.delta in the streaming path:
+                    # a refusal is visible output/proof of life, not an
+                    # empty response merely because it contains no text part.
+                    result.content += part.get("refusal") or ""
         elif kind == "function_call":
             result.tool_calls.append(
                 ToolCall(
@@ -193,6 +200,12 @@ async def chat_plain(request: dict, transport: HttpTransport) -> ChatResult:
     transport._record_exchange(
         "/responses", request, resp.status_code, dict(resp.headers), resp.text, decoded=data
     )
+    if data.get("status") == "failed":
+        error = data.get("error") or {}
+        message = error.get("message") if isinstance(error, dict) else None
+        # A 200 envelope with failed status is still a failed probe, even if
+        # the server included partial output before the error.
+        raise RequestError(message or "responses request failed")
     result = ChatResult(usage_source="none")
     result.e2e_ms = (time.perf_counter() - t0) * 1000
     _merge_responses_usage(result, data.get("usage"))
@@ -303,8 +316,11 @@ async def chat_stream(request: dict, transport: HttpTransport) -> ChatResult:
                         result.reasoning_channel or fallback.reasoning_channel
                     )
                 elif kind == "error":
+                    # Responses error events carry message/code/param at the
+                    # top level. Retain nested-error compatibility for proxies.
                     err = event.get("error") or {}
-                    stream_error = err.get("message") or "responses stream error"
+                    nested = err.get("message") if isinstance(err, dict) else None
+                    stream_error = event.get("message") or nested or "responses stream error"
                     break
         end_t = time.perf_counter()
         transport._record_exchange(

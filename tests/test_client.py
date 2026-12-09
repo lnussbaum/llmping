@@ -733,6 +733,83 @@ async def test_responses_stream_without_completed_is_a_loss():
             await c.chat("m", [{"role": "user", "content": "hi"}], stream=True)
 
 
+async def test_responses_plain_failed_is_an_error_even_with_partial_output():
+    body = json.dumps(
+        {
+            "object": "response",
+            "status": "failed",
+            "error": {"code": "server_error", "message": "upstream broke"},
+            "output": [
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "partial"}],
+                }
+            ],
+        }
+    ).encode()
+    seen: list[dict] = []
+    async with _stream_client(body, api="responses") as c:
+        c._dump = seen.append
+        with pytest.raises(RequestError, match="upstream broke"):
+            await c.chat("m", [{"role": "user", "content": "hi"}])
+    # The HTTP-200 failure envelope is still captured for diagnosis.
+    assert seen and seen[0]["response"]["body"]["status"] == "failed"
+
+
+async def test_responses_stream_failed_is_an_error_even_with_partial_output():
+    chunks = (
+        b'data: {"type":"response.output_text.delta","delta":"partial"}\n\n',
+        b'data: {"type":"response.failed","response":{"status":"failed",'
+        b'"error":{"code":"server_error","message":"upstream broke"},"output":[]}}\n\n',
+    )
+    async with _stream_client(*chunks, api="responses") as c:
+        with pytest.raises(RequestError, match="upstream broke"):
+            await c.chat("m", [{"role": "user", "content": "hi"}], stream=True)
+
+
+async def test_responses_plain_refusal_is_visible_content():
+    body = json.dumps(
+        {
+            "object": "response",
+            "status": "completed",
+            "output": [
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "refusal", "refusal": "I cannot answer."}],
+                }
+            ],
+        }
+    ).encode()
+    async with _stream_client(body, api="responses") as c:
+        res = await c.chat("m", [{"role": "user", "content": "hi"}])
+    assert res.content == "I cannot answer."
+    assert not res.streamed
+
+
+async def test_responses_stream_refusal_is_visible_content():
+    chunks = (
+        b'data: {"type":"response.refusal.delta","delta":"I cannot answer."}\n\n',
+        b'data: {"type":"response.completed","response":{"status":"completed","output":[]}}\n\n',
+    )
+    async with _stream_client(*chunks, api="responses") as c:
+        res = await c.chat("m", [{"role": "user", "content": "hi"}], stream=True)
+    assert res.content == "I cannot answer."
+    assert res.streamed
+
+
+async def test_responses_stream_error_uses_top_level_message():
+    # The Responses error-event schema has message/code/param at the top
+    # level, not nested under an `error` object.
+    chunk = (
+        b'data: {"type":"error","message":"upstream failed","code":"server_error","param":null}\n\n'
+    )
+    async with _stream_client(chunk, api="responses") as c:
+        with pytest.raises(RequestError, match="upstream failed"):
+            await c.chat("m", [{"role": "user", "content": "hi"}], stream=True)
+
+
 async def test_responses_wire_shape():
     seen: dict = {}
 
