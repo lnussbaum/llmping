@@ -1316,3 +1316,149 @@ async def test_connection_error(api):
     async with LLMClient("http://127.0.0.1:1/v1", timeout=1.0, api=api) as c:
         with pytest.raises(RequestError):
             await c.chat("m", [{"role": "user", "content": "hi"}], stream=True)
+async def test_terminal_missing_tool_arguments_preserve_streamed_arguments(placeholder):
+    chunks = (
+        b'data: {"type":"response.output_item.done","output_index":0,'
+        b'"item":{"type":"function_call","call_id":"a","name":"alpha",'
+        b'"arguments":"{\\"x\\":1}"}}\n\n',
+        (
+            'data: {"type":"response.completed","response":{"status":"completed","output":'
+            + json.dumps([placeholder])
+            + "}}\n\n"
+        ).encode(),
+    )
+    async with _stream_client(*chunks, api="responses") as c:
+        res = await c.chat("m", [{"role": "user", "content": "hi"}], stream=True)
+    assert [(call.name, call.arguments) for call in res.tool_calls] == [("alpha", '{"x":1}')]
+
+
+async def test_terminal_tool_placeholder_preserves_arguments_and_parallel_calls():
+    chunks = (
+        b'data: {"type":"response.output_item.done","output_index":0,'
+        b'"item":{"type":"function_call","call_id":"a","name":"alpha",'
+        b'"arguments":"{\\"x\\":1}"}}\n\n',
+        b'data: {"type":"response.completed","response":{"status":"completed",'
+        b'"output":[{"type":"function_call","call_id":"a","name":"alpha","arguments":""},'
+        b'{"type":"function_call","call_id":"b","name":"beta","arguments":"{}"}]}}\n\n',
+    )
+    async with _stream_client(*chunks, api="responses") as c:
+        res = await c.chat("m", [{"role": "user", "content": "hi"}], stream=True)
+    assert [(call.name, call.arguments) for call in res.tool_calls] == [
+        ("alpha", '{"x":1}'),
+        ("beta", "{}"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "placeholder",
+    [
+        {"call_id": "a", "name": "alpha"},
+        {"call_id": "a", "name": "alpha", "arguments": None},
+    ],
+)
+async def test_terminal_placeholder_tool_preserves_streamed_tool_calls():
+    chunks = (
+        b'data: {"type":"response.output_item.done","output_index":0,'
+        b'"item":{"type":"function_call","call_id":"a","name":"alpha","arguments":"{}"}}\n\n',
+        b'data: {"type":"response.completed","response":{"status":"completed",'
+        b'"output":[{"type":"function_call","id":"","call_id":"",'
+        b'"name":"","arguments":""}]}}\n\n',
+    )
+    async with _stream_client(*chunks, api="responses") as c:
+        res = await c.chat("m", [{"role": "user", "content": "hi"}], stream=True)
+    assert [call.name for call in res.tool_calls] == ["alpha"]
+
+
+@pytest.mark.parametrize(
+    "choices",
+    [
+        [{"delta": {"content": "A"}}, {"delta": {"content": "B"}}],
+        [
+            {"index": 0, "delta": {"content": "A"}},
+            {"index": 0, "delta": {"content": "B"}},
+        ],
+    ],
+)
+async def test_terminal_placeholder_reasoning_preserves_streamed_reasoning():
+    chunks = (
+        b'data: {"type":"response.reasoning_summary_text.delta","delta":"thinking"}\n\n',
+        b'data: {"type":"response.completed","response":{"status":"completed",'
+        b'"output":[{"type":"reasoning","summary":[]}]}}\n\n',
+    )
+    async with _stream_client(*chunks, api="responses") as c:
+        res = await c.chat("m", [{"role": "user", "content": "hi"}], stream=True)
+    assert res.reasoning_content == "thinking"
+
+
+async def test_terminal_placeholder_message_preserves_streamed_text():
+    chunks = (
+        b'data: {"type":"response.output_text.delta","delta":"pong"}\n\n',
+        b'data: {"type":"response.completed","response":{"status":"completed",'
+        b'"output":[{"type":"message","role":"assistant","content":[]}]}}\n\n',
+    )
+    async with _stream_client(*chunks, api="responses") as c:
+        res = await c.chat("m", [{"role": "user", "content": "hi"}], stream=True)
+    assert res.content == "pong"
+
+
+async def test_responses_terminal_reconciles_parallel_tool_calls():
+    chunks = (
+        b'data: {"type":"response.output_item.done","output_index":0,'
+        b'"item":{"type":"function_call","call_id":"a","name":"alpha","arguments":"{}"}}\n\n',
+        b'data: {"type":"response.completed","response":{"status":"completed",'
+        b'"output":[{"type":"function_call","call_id":"a","name":"alpha","arguments":"{}"},'
+        b'{"type":"function_call","call_id":"b","name":"beta","arguments":"{}"}]}}\n\n',
+    )
+    async with _stream_client(*chunks, api="responses") as c:
+        res = await c.chat("m", [{"role": "user", "content": "hi"}], stream=True)
+    assert [call.name for call in res.tool_calls] == ["alpha", "beta"]
+
+
+async def test_responses_terminal_reconciles_partial_reasoning():
+    chunks = (
+        b'data: {"type":"response.reasoning_summary_text.delta","delta":"think"}\n\n',
+        b'data: {"type":"response.completed","response":{"status":"completed",'
+        b'"output":[{"type":"reasoning","summary":['
+        b'{"type":"summary_text","text":"thinking"}]}]}}\n\n',
+    )
+    async with _stream_client(*chunks, api="responses") as c:
+        res = await c.chat("m", [{"role": "user", "content": "hi"}], stream=True)
+    assert res.reasoning_content == "thinking"
+
+
+async def test_responses_terminal_reconciles_partial_text():
+    chunks = (
+        b'data: {"type":"response.output_text.delta","delta":"po"}\n\n',
+        b'data: {"type":"response.completed","response":{"status":"completed",'
+        b'"output":[{"type":"message","role":"assistant",'
+        b'"content":[{"type":"output_text","text":"pong"}]}]}}\n\n',
+    )
+    async with _stream_client(*chunks, api="responses") as c:
+        res = await c.chat("m", [{"role": "user", "content": "hi"}], stream=True)
+    assert res.content == "pong"
+
+
+async def test_responses_failed_event_with_completed_status_is_an_error():
+    chunk = b'data: {"type":"response.failed","response":{"status":"completed","output":[]}}\n\n'
+    async with _stream_client(chunk, api="responses") as c:
+        with pytest.raises(RequestError, match="event/status mismatch"):
+            await c.chat("m", [{"role": "user", "content": "hi"}], stream=True)
+
+
+async def test_responses_completed_event_with_incomplete_status_is_an_error():
+    chunks = (
+        b'data: {"type":"response.output_text.delta","delta":"partial"}\n\n',
+        b'data: {"type":"response.completed","response":{"status":"incomplete",'
+        b'"incomplete_details":{"reason":"max_output_tokens"},"output":[]}}\n\n',
+    )
+    async with _stream_client(*chunks, api="responses") as c:
+        with pytest.raises(RequestError, match="max_output_tokens"):
+            await c.chat("m", [{"role": "user", "content": "hi"}], stream=True)
+
+
+@pytest.mark.parametrize("status", ["queued", "in_progress", "cancelled"])
+async def test_responses_plain_noncompleted_status_is_an_error(status):
+    body = json.dumps({"object": "response", "status": status, "output": []}).encode()
+    async with _stream_client(body, api="responses") as c:
+        with pytest.raises(RequestError, match="status not completed"):
+            await c.chat("m", [{"role": "user", "content": "hi"}])

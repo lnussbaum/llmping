@@ -226,10 +226,15 @@ async def chat_plain(request: dict, transport: HttpTransport) -> ChatResult:
         details = data.get("incomplete_details") or {}
         reason = details.get("reason") if isinstance(details, dict) else None
         raise RequestError(f"responses incomplete: {reason}" if reason else "responses incomplete")
+    if data.get("status") != "completed":
+        raise RequestError(f"responses status not completed: {data.get('status')!r}")
     result = ChatResult(usage_source="none")
     result.e2e_ms = (time.perf_counter() - t0) * 1000
     _merge_responses_usage(result, data.get("usage"))
-    _parse_responses_output(result, data.get("output") or [])
+    try:
+        _parse_responses_output(result, data.get("output"))
+    except (ValueError, AttributeError, TypeError, KeyError) as e:
+        raise RequestError(f"invalid /responses response: {e}") from e
     result.finish_reason = data.get("status")
     return result
 
@@ -306,10 +311,11 @@ async def chat_stream(request: dict, transport: HttpTransport) -> ChatResult:
                 _merge_responses_usage(result, response.get("usage"))
                 if response.get("status"):
                     result.finish_reason = response["status"]
-                if kind == "response.failed":
+                status = response.get("status")
+                if status == "failed":
                     err = response.get("error") or {}
                     stream_error = err.get("message") or "responses stream failed"
-                elif kind == "response.incomplete":
+                elif status == "incomplete":
                     details = response.get("incomplete_details") or {}
                     reason = details.get("reason") if isinstance(details, dict) else None
                     stream_error = (
@@ -317,23 +323,65 @@ async def chat_stream(request: dict, transport: HttpTransport) -> ChatResult:
                         if reason
                         else "responses stream incomplete"
                     )
+                elif status != "completed" or kind != "response.completed":
+                    stream_error = (
+                        f"responses terminal event/status mismatch: {kind} with status {status!r}"
+                    )
                 # The completed response carries the full output. Fill
                 # any gap a stream that only sent item/done events left,
                 # without duplicating text that already arrived as deltas.
-                output = response.get("output") or []
+                output = response.get("output")
                 fallback = ChatResult()
                 _parse_responses_output(fallback, output)
                 has_output = bool(fallback.content or fallback.reasoning_content) or any(
-                    _responses_item_has_output(item) for item in output
+                    _responses_item_has_output(item) for item in output or []
                 )
                 if first_token_t is None and has_output:
                     first_token_t = now
-                if not result.content:
-                    result.content = fallback.content
-                if not result.reasoning_content:
-                    result.reasoning_content = fallback.reasoning_content
-                if not result.tool_calls:
-                    result.tool_calls = fallback.tool_calls
+                if status == "completed" and output:
+                    # A completed envelope is authoritative full output,
+                    # not merely a fallback for entirely empty channels.
+                    # Replace each item type it contains so omitted deltas
+                    # or parallel calls cannot be lost. Empty output keeps
+                    # delta-only proxy streams intact.
+                    kinds = {item.get("type") for item in output if isinstance(item, dict)}
+                    if "message" in kinds and fallback.content:
+                        result.content = fallback.content
+                    if "reasoning" in kinds and fallback.reasoning_content:
+                        result.reasoning_content = fallback.reasoning_content
+                    if "function_call" in kinds:
+                        # Reconcile calls individually: a placeholder with a
+                        # name/id but no arguments must not erase a populated
+                        # streamed call, and parallel calls must not collapse.
+                        merged = list(result.tool_calls)
+                        terminal_items = [
+                            item
+                            for item in output
+                            if isinstance(item, dict) and item.get("type") == "function_call"
+                        ]
+                        for item, call in zip(terminal_items, fallback.tool_calls, strict=True):
+                            if not _responses_item_has_output(item):
+                                continue
+                            key = call.id or call.name
+                            existing = next(
+                                (
+                                    i
+                                    for i, current in enumerate(merged)
+                                    if (current.id or current.name) == key
+                                ),
+                                None,
+                            )
+                            if existing is None:
+                                merged.append(call)
+                            elif item.get("arguments"):
+                                # Use the raw field, not its "{}"-normalized
+                                # form: missing/null/empty arguments are
+                                # placeholders, not authoritative new input.
+                                merged[existing] = call
+                            # Empty terminal arguments preserve any streamed
+                            # arguments already accumulated for this call.
+                        if merged:
+                            result.tool_calls = merged
                 result.reasoning_channel = result.reasoning_channel or fallback.reasoning_channel
             elif kind == "error":
                 # Responses error events carry message/code/param at the

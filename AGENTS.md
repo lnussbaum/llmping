@@ -169,8 +169,10 @@ entirely on the command line.
   and traffic dump); successful response bodies are unaffected.
 - Streaming reassembles complete SSE events (multiple `data:` lines joined
   at the blank-line boundary). Responses `failed` and `incomplete` envelopes
-  are losses in plain and streaming modes, and `[DONE]` alone is not a
-  Responses terminal event; Anthropic requires `message_stop` even after a
+  are losses in plain and streaming modes, only nested `status: completed`
+  is a successful Responses outcome, and terminal full output reconciles
+  partial text/reasoning/tool accumulators; `[DONE]` alone is not a Responses
+  terminal event. Anthropic requires `message_stop` even after a
   `stop_reason`. TTFT starts only on payload-bearing output, not empty
   lifecycle/signature events. `usage_source` is `"server"` vs `"none"` — a
   cheap way to tell real servers (which honour `include_usage`) from wrappers.
