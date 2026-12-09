@@ -1,7 +1,7 @@
 [project]
 name = "llmping"
 version = "0.1.0"
-description = "Ping-like health probes for OpenAI-compatible LLM servers"
+description = "Ping-like health probes for OpenAI-compatible, Anthropic, and OpenAI Responses LLM servers"
 readme = "README.md"
 requires-python = ">=3.13"
 authors = [{ name = "Lucas Nussbaum", email = "lucas.nussbaum@inria.fr" }]

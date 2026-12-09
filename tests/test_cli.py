@@ -833,7 +833,7 @@ def test_short_help_flag(tmp_path):
     long = runner.invoke(app, ["--help"])
     assert short.exit_code == 0 and long.exit_code == 0
     plain = _strip_ansi(short.output)
-    assert "Ping OpenAI-compatible LLM servers" in plain
+    assert "Ping OpenAI-compatible, Anthropic Messages, and OpenAI Responses LLM servers" in plain
     assert "--provider" in plain and "-p" in plain
 
 

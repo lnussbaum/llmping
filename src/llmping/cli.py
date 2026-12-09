@@ -198,7 +198,7 @@ class _ScenarioListGroup(typer.core.TyperGroup):
 app = typer.Typer(
     name="llmping",
     help=(
-        "Ping OpenAI-compatible LLM servers.\n\n"
+        "Ping OpenAI-compatible, Anthropic Messages, and OpenAI Responses LLM servers.\n\n"
         "Providers (endpoints + tokens) come from providers.yaml, or from "
         "the environment: $LLMPING_PROVIDER (default --provider), "
         "$LLMPING_BASE_URL / $LLMPING_TOKEN (fill in any provider that "

@@ -7,8 +7,9 @@ and exit codes that monitoring can act on.
 
 ![llmping run against the repo's mock server: live per-round lines, then the statistics summary](doc/screenshot1.png)
 
-Each round sends one request and prints a live line; a Ctrl-C-safe
-statistics summary closes the run:
+Each round runs one scenario session (one request for `pingpong`, one or
+more for tool scenarios) and prints a live line; a Ctrl-C-safe statistics
+summary closes the run:
 
 ```
 reply from mistral: seq=0 ttft=56.5ms e2e=1571.6ms turns=2 in=150 cached=62 tokens=21 chars=92
@@ -28,8 +29,10 @@ ttft min/avg/max/mdev = 26.9/37.1/56.5/13.0 ms
 
 `in=`/`cached=` are the server's own token counts (`cached` = how much of
 the prompt the server served from KV cache); `tokens=`/`chars=` are the
-output side. The example above is an `agentic-basic` session (two model
-turns per round) against the repo's mock server.
+output side. When the server reports no usage, the live token fields are
+omitted and JSON token totals are `null`, not zero. The example above is an
+`agentic-basic` session (two model turns per round) against the repo's mock
+server.
 
 ## What it measures
 
@@ -105,8 +108,8 @@ providers:
 
 `api` defaults to `openai` (`/chat/completions`, `Authorization: Bearer`).
 Set `api: anthropic` for Claude's Messages API (`/messages`, `x-api-key` and
-`Authorization: Bearer` plus `anthropic-version`), or `api: responses` for OpenAI's Responses API
-(`/responses`). Aliases such as `chat`, `claude`, `resp`, and
+`Authorization: Bearer` plus `anthropic-version`), or `api: responses` for
+OpenAI's Responses API (`/responses`). Aliases such as `chat`, `claude`, `resp`, and
 `openai-responses` are accepted and normalised in the report. Streaming,
 usage/cached tokens, `--list-models`, and all scenarios — including tool use —
 work on all three protocols. Anthropic thinking blocks and Responses
@@ -156,8 +159,10 @@ leaves them out: per-provider `LLMPING_BASE_URL_<NAME>` /
 `LLMPING_TOKEN_<NAME>` (name uppercased, non-alphanumeric → `_`) override the
 global `LLMPING_BASE_URL` / `LLMPING_TOKEN`; an explicit YAML value always
 wins. `$LLMPING_PROVIDER` is the default `--provider`. There are
-**no `--base-url` / `--token` flags** — secrets never appear
-on a command line (they would leak into shell history and `ps`).
+**no `--base-url` / `--token` flags** — connection credentials come from
+providers.yaml or the environment instead. Header values supplied with
+`--header` are visible in shell history and `ps`, so use provider YAML for
+anything secret.
 
 ## Usage
 
@@ -221,8 +226,10 @@ Exit codes: `0` ok · `1` degraded (ping loss, or a failed `--list-models` reque
 schedules llmping across a target list on cron and renders the collected
 history into a static HTML dashboard (status cards, per-target uPlot
 charts, comparison pages for targets sharing a `group:`, time-window
-chips). History is append-only JSONL; the site is self-contained and
-needs no server.
+chips). History is append-only JSONL. The site needs no application server,
+but interactive charts load pinned uPlot assets from a CDN and therefore
+need internet access. This monitoring addon lives in the source checkout,
+not the pipx-installed package, so run it from a checkout.
 
 ```bash
 python scripts/llmping-run.py probe --report    # probe all targets, regenerate site/
