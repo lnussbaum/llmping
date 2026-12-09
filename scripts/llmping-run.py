@@ -88,7 +88,7 @@ def _int_value(target: dict[str, Any], key: str, default: int, minimum: int) -> 
         raise ValueError(f"{key} must be an integer >= {minimum}")
     try:
         value = int(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise ValueError(f"{key} must be a finite integer >= {minimum}") from None
     if isinstance(raw, float) and not raw.is_integer():
         raise ValueError(f"{key} must be an integer >= {minimum}")
@@ -211,7 +211,7 @@ def _llmping_argv(target: dict[str, Any], providers: str | None) -> list[str]:
     if target.get("scenario") is not None:
         argv += ["--scenario", str(target["scenario"])]
     if target.get("count") is not None:
-        argv += ["--count", str(target["count"])]
+        argv += ["--count", str(_int_value(target, "count", 1, 1))]
     if target.get("interval") is not None:
         argv += ["--interval", str(target["interval"])]
     if target.get("timeout") is not None:
@@ -223,7 +223,7 @@ def _llmping_argv(target: dict[str, Any], providers: str | None) -> list[str]:
     if target.get("reasoning_effort") is not None:
         argv += ["--reasoning-effort", str(target["reasoning_effort"])]
     if target.get("pad") is not None:
-        argv += ["--pad", str(target["pad"])]
+        argv += ["--pad", str(_int_value(target, "pad", 0, 0))]
     if target.get("nonce"):
         argv += ["--nonce"]
     return argv

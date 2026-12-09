@@ -113,6 +113,29 @@ def test_llmping_argv_forwards_current_run_options(monkeypatch):
     ]
 
 
+def test_llmping_argv_normalizes_integral_floats_for_core_parser(tmp_path, monkeypatch):
+    wrapper = _wrapper()
+    monkeypatch.setattr(wrapper, "_llmping_bin", lambda: "llmping")
+    path = tmp_path / "probes.yaml"
+    path.write_text(
+        yaml.safe_dump(
+            {"targets": [{"name": "t", "provider": "p", "model": "m", "count": 1.0, "pad": 2.0}]}
+        )
+    )
+    target = wrapper._load_targets(path, None)[0]
+    argv = wrapper._llmping_argv(target, None)
+    count = argv[argv.index("--count") + 1]
+    pad = argv[argv.index("--pad") + 1]
+    assert count == "1"
+    assert pad == "2"
+
+    from llmping.cli import _resolve_count
+    from llmping.config import Target
+
+    assert _resolve_count(count) == 1
+    assert Target(model="m", padding=int(pad)).padding == 2
+
+
 def test_probe_timeout_is_turn_aware_and_honors_overrides():
     wrapper = _wrapper()
     assert wrapper._probe_timeout({}) == 181.0
@@ -137,6 +160,9 @@ def test_target_validation_rejects_unknown_keys(tmp_path):
     ("overrides", "match"),
     [
         ({"count": "inf"}, "count.*finite integer"),
+        ({"count": float("inf")}, "count.*finite integer"),
+        ({"pad": float("inf")}, "pad.*finite integer"),
+        ({"max_turns": float("inf")}, "max_turns.*finite integer"),
         ({"count": 0}, "count"),
         ({"interval": 0}, "interval"),
         ({"timeout": float("nan")}, "timeout"),
