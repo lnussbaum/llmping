@@ -176,14 +176,21 @@ def _responses_item_has_output(item: Any) -> bool:
 
 
 def _parse_responses_output(result: ChatResult, output: Any) -> None:
-    for item in output or []:
+    if output is None:
+        return
+    if not isinstance(output, list):
+        raise ValueError("output must be a list")
+    for item in output:
         if not isinstance(item, dict):
-            continue
+            raise ValueError("output items must be objects")
         kind = item.get("type")
         if kind == "message":
-            for part in item.get("content") or []:
+            content = item.get("content")
+            if content is not None and not isinstance(content, list):
+                raise ValueError("message content must be a list")
+            for part in content or []:
                 if not isinstance(part, dict):
-                    continue
+                    raise ValueError("message content parts must be objects")
                 if part.get("type") == "output_text":
                     result.content += part.get("text") or ""
                 elif part.get("type") == "refusal":
@@ -201,11 +208,21 @@ def _parse_responses_output(result: ChatResult, output: Any) -> None:
             )
         elif kind == "reasoning":
             result.reasoning_channel = True
-            for part in item.get("summary") or []:
-                if isinstance(part, dict) and part.get("type") == "summary_text":
+            summary = item.get("summary")
+            content = item.get("content")
+            if summary is not None and not isinstance(summary, list):
+                raise ValueError("reasoning summary must be a list")
+            if content is not None and not isinstance(content, list):
+                raise ValueError("reasoning content must be a list")
+            for part in summary or []:
+                if not isinstance(part, dict):
+                    raise ValueError("reasoning summary parts must be objects")
+                if part.get("type") == "summary_text":
                     result.reasoning_content += part.get("text") or ""
-            for part in item.get("content") or []:
-                if isinstance(part, dict) and part.get("type") == "reasoning_text":
+            for part in content or []:
+                if not isinstance(part, dict):
+                    raise ValueError("reasoning content parts must be objects")
+                if part.get("type") == "reasoning_text":
                     result.reasoning_content += part.get("text") or ""
 
 
@@ -274,7 +291,11 @@ async def chat_stream(request: dict, transport: HttpTransport) -> ChatResult:
                 frames.append(event)
             kind = event.get("type")
             if kind == "response.output_item.added":
-                item = event.get("item") or {}
+                item = event.get("item")
+                if item is None:
+                    item = {}
+                elif not isinstance(item, dict):
+                    raise ValueError("output item must be an object")
                 if item.get("type") == "reasoning":
                     result.reasoning_channel = True
                 if first_token_t is None and _responses_item_has_output(item):
@@ -297,7 +318,11 @@ async def chat_stream(request: dict, transport: HttpTransport) -> ChatResult:
                 if event.get("delta") and first_token_t is None:
                     first_token_t = now
             elif kind == "response.output_item.done":
-                item = event.get("item") or {}
+                item = event.get("item")
+                if item is None:
+                    item = {}
+                elif not isinstance(item, dict):
+                    raise ValueError("output item must be an object")
                 if item.get("type") == "function_call":
                     result.tool_calls.append(
                         ToolCall(

@@ -108,11 +108,13 @@ def _anthropic_request(payload: dict[str, Any]) -> dict[str, Any]:
             request["tool_choice"] = {"type": "none"}
         elif choice == "required":
             request["tool_choice"] = {"type": "any"}
-        elif isinstance(choice, dict) and choice.get("type") == "function":
+        elif isinstance(choice, dict) and choice.get("type") == "function" and "function" in choice:
             request["tool_choice"] = {
                 "type": "tool",
                 "name": (choice.get("function") or {}).get("name") or "",
             }
+        elif isinstance(choice, dict):
+            request["tool_choice"] = choice
     if payload.get("stop") is not None:
         stop = payload["stop"]
         request["stop_sequences"] = [stop] if isinstance(stop, str) else stop
@@ -203,24 +205,30 @@ async def chat_plain(request: dict, transport: HttpTransport) -> ChatResult:
     result = ChatResult(usage_source="none")
     result.e2e_ms = (time.perf_counter() - t0) * 1000
     _merge_usage(result, data.get("usage"))
-    for block in data.get("content") or []:
-        if not isinstance(block, dict):
-            continue
-        kind = block.get("type")
-        if kind == "text":
-            result.content += block.get("text") or ""
-        elif kind == "thinking":
-            result.reasoning_content += block.get("thinking") or ""
-            result.reasoning_channel = True
-        elif kind == "tool_use":
-            args = block.get("input")
-            result.tool_calls.append(
-                ToolCall(
-                    id=block.get("id"),
-                    name=block.get("name") or "",
-                    arguments=json.dumps(args if isinstance(args, dict) else {}),
+    content = data.get("content")
+    if content is not None and not isinstance(content, list):
+        raise RequestError("invalid /messages response: content must be a list")
+    try:
+        for block in content or []:
+            if not isinstance(block, dict):
+                raise ValueError("content blocks must be objects")
+            kind = block.get("type")
+            if kind == "text":
+                result.content += block.get("text") or ""
+            elif kind == "thinking":
+                result.reasoning_content += block.get("thinking") or ""
+                result.reasoning_channel = True
+            elif kind == "tool_use":
+                args = block.get("input")
+                result.tool_calls.append(
+                    ToolCall(
+                        id=block.get("id"),
+                        name=block.get("name") or "",
+                        arguments=json.dumps(args if isinstance(args, dict) else {}),
+                    )
                 )
-            )
+    except (ValueError, AttributeError, TypeError, KeyError) as e:
+        raise RequestError(f"invalid /messages response: {e}") from e
     result.finish_reason = data.get("stop_reason")
     return result
 
@@ -251,7 +259,11 @@ async def chat_stream(request: dict, transport: HttpTransport) -> ChatResult:
                 _merge_usage(result, message.get("usage"))
             elif kind == "content_block_start":
                 index = event.get("index", 0)
-                block = event.get("content_block") or {}
+                block = event.get("content_block")
+                if block is None:
+                    block = {}
+                elif not isinstance(block, dict):
+                    raise ValueError("content_block must be an object")
                 btype = block.get("type")
                 state: dict[str, Any] = {"type": btype}
                 if btype == "tool_use":

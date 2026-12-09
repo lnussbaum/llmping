@@ -99,10 +99,21 @@ class LLMClient:
         transport/HTTP errors (no retries, like `chat`).
         """
         resp = await self._transport._request("GET", "/models")
+        data: Any = None
         try:
             data = resp.json()
             if not isinstance(data, dict):
                 raise ValueError("response is not a JSON object")
+            entries = data.get("data")
+            if not isinstance(entries, list):
+                raise ValueError("data must be a list")
+            ids: list[str] = []
+            for entry in entries:
+                if not isinstance(entry, dict) or not isinstance(entry.get("id"), str):
+                    raise ValueError("every model entry must have a string id")
+                if not entry["id"]:
+                    raise ValueError("model ids must be non-empty")
+                ids.append(entry["id"])
         except ValueError as e:
             self._transport._record_exchange(
                 "/models",
@@ -110,6 +121,7 @@ class LLMClient:
                 resp.status_code,
                 dict(resp.headers),
                 resp.text,
+                decoded=data if isinstance(data, dict) else None,
                 method="GET",
                 note=f"invalid response: {e}",
             )
@@ -123,8 +135,7 @@ class LLMClient:
             decoded=data,
             method="GET",
         )
-        entries = data.get("data")
-        return [e["id"] for e in (entries or []) if isinstance(e, dict) and e.get("id")]
+        return ids
 
     async def chat(
         self,

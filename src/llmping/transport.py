@@ -248,6 +248,11 @@ class HttpTransport:
         except httpx.HTTPError as e:
             record(note=f"{type(e).__name__}: {e}")
             raise RequestError(f"{type(e).__name__}: {e}") from e
+        except (ValueError, AttributeError, TypeError, KeyError, IndexError) as e:
+            # Wrongly shaped but syntactically valid remote events are still
+            # protocol failures, and their exchange must remain diagnosable.
+            record(note=f"invalid stream event: {e}")
+            raise RequestError(f"invalid stream event: {e}") from e
 
     async def _error_body(self, resp: httpx.Response) -> str:
         """Read an error body while retaining at most ERROR_BODY_LIMIT bytes.

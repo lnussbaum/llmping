@@ -51,20 +51,30 @@ async def chat_plain(payload: dict, transport: HttpTransport) -> ChatResult:
     # None — but e2e is the whole request latency (the path is
     # reachable from ping via `--extra-body '{"stream": false}'`).
     result.e2e_ms = (time.perf_counter() - t0) * 1000
-    choice = (data.get("choices") or [{}])[0]
-    msg = choice.get("message") or {}
-    result.content = msg.get("content") or ""
-    result.reasoning_content = msg.get("reasoning_content") or msg.get("reasoning") or ""
-    if "reasoning_content" in msg or "reasoning" in msg:
-        result.reasoning_channel = True
-    result.finish_reason = choice.get("finish_reason")
-    for tc in msg.get("tool_calls") or []:
-        fn = tc.get("function") or {}
-        result.tool_calls.append(
-            ToolCall(
-                id=tc.get("id"), name=fn.get("name") or "", arguments=fn.get("arguments") or ""
+    choices = data.get("choices")
+    if not isinstance(choices, list) or not choices:
+        raise RequestError("invalid chat response: choices must be a non-empty list")
+    if len(choices) != 1:
+        raise RequestError("multiple choices in response (n>1 unsupported)")
+    try:
+        choice = choices[0]
+        if not isinstance(choice, dict) or not isinstance(choice.get("message"), dict):
+            raise ValueError("choice and message must be objects")
+        msg = choice["message"]
+        result.content = msg.get("content") or ""
+        result.reasoning_content = msg.get("reasoning_content") or msg.get("reasoning") or ""
+        if "reasoning_content" in msg or "reasoning" in msg:
+            result.reasoning_channel = True
+        result.finish_reason = choice.get("finish_reason")
+        for tc in msg.get("tool_calls") or []:
+            fn = tc.get("function") or {}
+            result.tool_calls.append(
+                ToolCall(
+                    id=tc.get("id"), name=fn.get("name") or "", arguments=fn.get("arguments") or ""
+                )
             )
-        )
+    except (ValueError, AttributeError, TypeError, KeyError, IndexError) as e:
+        raise RequestError(f"invalid chat response: {e}") from e
     usage = _parse_usage(data.get("usage"))
     if usage:
         result.usage = usage
