@@ -413,6 +413,8 @@ async def run_ping(
                 if on_sample is not None:
                     on_sample(sample)
             seq += 1
+            if count is not None and seq >= count:
+                break  # no cadence sleep after the final completed round
             wait = round_t0 + seq * interval - time.perf_counter()
             if wait > 0:
                 await asyncio.sleep(wait)

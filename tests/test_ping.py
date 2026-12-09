@@ -354,6 +354,27 @@ async def test_ping_agentic_wrong_answer_is_loss(mock_server_wrong_answer):
     assert stats[0].stats()["loss_pct"] == 100.0
 
 
+class _ImmediateClient:
+    async def chat(self, *args, **kwargs):
+        return ChatResult(content="pong", ttft_ms=1.0, e2e_ms=1.0)
+
+
+async def test_finite_runs_skip_only_the_trailing_sleep(monkeypatch):
+    sleeps: list[float] = []
+
+    async def spy(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    monkeypatch.setattr("llmping.ping.asyncio.sleep", spy)
+    client = _ImmediateClient()
+    await run_ping(client, _cfg(), count=1, interval=60)
+    assert sleeps == []
+
+    await run_ping(client, _cfg(), count=2, interval=60)
+    assert len(sleeps) == 1
+    assert sleeps[0] > 0  # cadence between rounds is preserved
+
+
 async def test_ping_count_inf_cancel_returns_partial_stats(mock_server):
     # Ctrl-C under `asyncio.run` (3.11+) arrives as CancelledError on the main
     # task (its SIGINT handler cancels it), not KeyboardInterrupt. run_ping
