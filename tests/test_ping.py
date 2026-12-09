@@ -8,7 +8,7 @@ from dataclasses import replace
 
 import pytest
 
-from llmping.client import ChatResult, LLMClient, ToolCall
+from llmping.client import ChatResult, LLMClient, ToolCall, Usage
 from llmping.config import ConfigError, Target
 from llmping.ping import _run_scenario, run_ping
 from llmping.scenario import BUGGY_HELLO, FIXED_HELLO, HELLO_PATH, load_scenario
@@ -820,3 +820,46 @@ async def test_ping_nonce_with_pad_compose(mock_server):
     assert c.startswith("[nonce ")
     assert "Reply with the single word: pong." in c
     assert "Padding begins" in c  # pad applied after the (nonced) prompt
+
+
+async def test_ping_missing_usage_stays_none(mock_server):
+    async with LLMClient(mock_server.base_url) as client:
+        stats, _ = await run_ping(
+            client,
+            [Target(model="m", extra_body={"stream_options": {"include_usage": False}})],
+            count=1,
+            interval=0,
+        )
+    sample = stats[0].samples[0]
+    assert sample.ok
+    assert sample.output_tokens is None
+    assert sample.input_tokens is None
+    assert sample.cached_tokens is None
+    summary = stats[0].stats()
+    assert summary["tokens"] is None
+    assert summary["input_tokens"] is None
+    assert summary["cached_tokens"] is None
+
+
+class _UsageToggleClient:
+    def __init__(self):
+        self.calls = 0
+
+    async def chat(self, *args, **kwargs):
+        self.calls += 1
+        usage = (
+            Usage(prompt_tokens=10, completion_tokens=5, cached_tokens=2)
+            if self.calls == 1
+            else None
+        )
+        return ChatResult(content="pong", usage=usage, ttft_ms=1.0, e2e_ms=1.0)
+
+
+async def test_ping_sums_only_turns_and_rounds_that_report_usage():
+    stats, _ = await run_ping(_UsageToggleClient(), _cfg(), count=2, interval=0)
+    assert stats[0].samples[0].output_tokens == 5
+    assert stats[0].samples[1].output_tokens is None
+    summary = stats[0].stats()
+    assert summary["tokens"] == 5
+    assert summary["input_tokens"] == 10
+    assert summary["cached_tokens"] == 2

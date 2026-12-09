@@ -503,25 +503,16 @@ async def test_models_malformed_json_is_a_request_error():
             await c.models()
 
 
-async def test_output_tokens_none_without_usage(mock_server, monkeypatch):
+async def test_output_tokens_none_without_usage(mock_server):
     # A server that sends NO usage block reports no token count — a chunk
     # count is not a token count, and the fallback mislabeled frames as
     # tokens. output_tokens must be None instead.
-    async def no_usage(payload):
-        return {}
-
     async with LLMClient(mock_server.base_url, "tok") as c:
-        orig = c._chat_stream
-
-        async def strip_usage(payload):
-            res = await orig(payload)
-            res.usage = None
-            res.usage_source = "none"
-            return res
-
-        monkeypatch.setattr(c, "_chat_stream", strip_usage)
         res = await c.chat(
-            "m", [{"role": "user", "content": "Reply with the single word: pong."}], stream=True
+            "m",
+            [{"role": "user", "content": "Reply with the single word: pong."}],
+            stream=True,
+            extra_body={"stream_options": {"include_usage": False}},
         )
     assert res.usage is None
     assert res.streamed

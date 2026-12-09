@@ -6,7 +6,7 @@ import asyncio
 import json
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from typing import Any, TypedDict
 
@@ -77,9 +77,9 @@ class ModelStats(TypedDict):
     loss_pct: float
     e2e: metrics.LatencyStats
     ttft: metrics.LatencyStats
-    tokens: int
-    input_tokens: int
-    cached_tokens: int
+    tokens: int | None
+    input_tokens: int | None
+    cached_tokens: int | None
     chars: int
     turns: int
 
@@ -115,6 +115,10 @@ class PingStats:
         return [s.ttft_ms for s in self.samples if s.ok and s.ttft_ms is not None]
 
     def stats(self) -> ModelStats:
+        def sum_reported(values: Iterable[int | None]) -> int | None:
+            reported = [value for value in values if value is not None]
+            return sum(reported) if reported else None
+
         return {
             "sent": len(self.samples),
             "replies": sum(1 for s in self.samples if s.ok),
@@ -123,9 +127,9 @@ class PingStats:
             ),
             "e2e": metrics.ping_stats(self.e2es()),
             "ttft": metrics.ping_stats(self.ttfts()),
-            "tokens": sum(s.output_tokens or 0 for s in self.samples),
-            "input_tokens": sum(s.input_tokens or 0 for s in self.samples),
-            "cached_tokens": sum(s.cached_tokens or 0 for s in self.samples),
+            "tokens": sum_reported(s.output_tokens for s in self.samples),
+            "input_tokens": sum_reported(s.input_tokens for s in self.samples),
+            "cached_tokens": sum_reported(s.cached_tokens for s in self.samples),
             "chars": sum(s.chars or 0 for s in self.samples),
             "turns": sum(s.turns or 0 for s in self.samples),
         }
@@ -230,9 +234,9 @@ async def _run_scenario(client: LLMClient, entry: Target, scenario: Scenario) ->
 
     ttft: float | None = None
     session_t0 = time.perf_counter()
-    input_tokens = 0
-    output_tokens = 0
-    cached_tokens = 0
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    cached_tokens: int | None = None
     chars = 0
     required_called = not required_tool  # nothing to gate for the plain probe
     # Sticky per session: once any reply exposed a reasoning channel (even
@@ -283,10 +287,11 @@ async def _run_scenario(client: LLMClient, entry: Target, scenario: Scenario) ->
         # input_tokens: the server's count for THIS turn's prompt; summing
         # over turns reports the whole conversation's billed input
         if r.usage is not None and r.usage.prompt_tokens is not None:
-            input_tokens += r.usage.prompt_tokens
+            input_tokens = (input_tokens or 0) + r.usage.prompt_tokens
         if r.usage is not None and r.usage.cached_tokens is not None:
-            cached_tokens += r.usage.cached_tokens
-        output_tokens += r.output_tokens or 0
+            cached_tokens = (cached_tokens or 0) + r.usage.cached_tokens
+        if r.output_tokens is not None:
+            output_tokens = (output_tokens or 0) + r.output_tokens
         chars += _len_chars(r.content, r.reasoning_content)
         if r.reasoning_channel or r.reasoning_content:
             reasoning_required = True
