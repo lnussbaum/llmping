@@ -39,7 +39,7 @@ class SSEDecoder:
 
     def feed_line(self, line: str) -> DataLine | None:
         """Consume one line, returning an event only at its blank-line boundary."""
-        if not line.strip():
+        if line == "":
             return self.finish()
         stripped = line.strip()
         if stripped.startswith("data:"):

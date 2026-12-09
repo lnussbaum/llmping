@@ -324,6 +324,16 @@ async def test_multiline_sse_events_are_valid(api):
     assert res.content == "pong"
 
 
+async def test_whitespace_only_sse_line_is_not_an_event_boundary():
+    chunks = (
+        b'data: {"choices":[\n   \n',
+        b'data: {"delta":{"content":"pong"},"finish_reason":"stop"}]}\n\n',
+    )
+    async with _stream_client(*chunks) as c:
+        res = await c.chat("m", [{"role": "user", "content": "hi"}], stream=True)
+    assert res.content == "pong"
+
+
 def test_sse_decoder_flushes_final_event_at_eof():
     from llmping.sse import SSEDecoder
 
