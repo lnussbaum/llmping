@@ -29,7 +29,7 @@ providers:
     token: s3cr3t             # put a real token here, never commit it
     # headers:                # optional extra request headers, sent verbatim
     #   x-litellm-enable-message-redaction: true
-  # Anthropic Messages API (`/messages`, x-api-key) instead of
+  # Anthropic Messages API (`/messages`, x-api-key + Authorization Bearer) instead of
   # OpenAI-compatible `/chat/completions`:
   # - name: claude
   #   api: anthropic

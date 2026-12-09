@@ -98,7 +98,8 @@ entirely on the command line.
   bare `--scenario` listing.
 - `api` selects the **wire protocol**, not the model: `openai` (the default:
   `POST /chat/completions`, `Authorization: Bearer`), `anthropic` (the
-  Messages API: `POST /messages`, `x-api-key` + `anthropic-version:
+  Messages API: `POST /messages`, `x-api-key` + `Authorization: Bearer` +
+  `anthropic-version:
   2023-06-01`), or `responses` (OpenAI Responses: `POST /responses`,
   `Authorization: Bearer`, `input` items, `store: false` by default).
   Aliases (`chat`, `claude`, `resp`, `openai-responses`, …) are normalised
@@ -139,7 +140,8 @@ entirely on the command line.
   `_run_scenario` — tool-less scenarios take the single-turn path there.
 - **Never `.env`, never a token on the command line** — the token lives in
   `providers.yaml` or `LLMPING_TOKEN*` only; empty token ⇒ the auth header
-  is omitted (`Authorization` for OpenAI, `x-api-key` for Anthropic).
+  is omitted (`Authorization` for OpenAI; `Authorization` and `x-api-key` for
+  Anthropic).
 
 ## Behavior you'd otherwise get wrong
 

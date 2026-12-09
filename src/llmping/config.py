@@ -11,7 +11,7 @@ targets to maintain.
                  # built by the CLI, not YAML
 
 `api` selects the wire protocol: `openai` (the default, `/chat/completions`),
-`anthropic` (Messages API, `/messages`, `x-api-key` auth), or `responses`
+`anthropic` (Messages API, `/messages`, `x-api-key` + Bearer auth), or `responses`
 (OpenAI Responses API, `/responses`). Aliases such as `chat`, `claude`, and
 `resp` are normalised to those canonical names.
 

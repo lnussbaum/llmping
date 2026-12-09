@@ -94,7 +94,7 @@ providers:
     headers:                  # optional extra request headers, sent verbatim
       x-litellm-enable-message-redaction: true
   - name: claude
-    api: anthropic            # Messages API: POST /messages, x-api-key
+    api: anthropic            # Messages API: POST /messages, x-api-key + Bearer
     base_url: https://api.anthropic.com/v1
     token: sk-ant-...
   - name: openai-responses
@@ -104,8 +104,8 @@ providers:
 ```
 
 `api` defaults to `openai` (`/chat/completions`, `Authorization: Bearer`).
-Set `api: anthropic` for Claude's Messages API (`/messages`, `x-api-key` plus
-`anthropic-version`), or `api: responses` for OpenAI's Responses API
+Set `api: anthropic` for Claude's Messages API (`/messages`, `x-api-key` and
+`Authorization: Bearer` plus `anthropic-version`), or `api: responses` for OpenAI's Responses API
 (`/responses`). Aliases such as `chat`, `claude`, `resp`, and
 `openai-responses` are accepted and normalised in the report. Streaming,
 usage/cached tokens, `--list-models`, and all scenarios — including tool use —

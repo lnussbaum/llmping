@@ -76,8 +76,11 @@ class HttpTransport:
         """
         if self._dump is None:
             return
-        auth_header = "x-api-key" if self.api == "anthropic" else "authorization"
-        request_headers: dict[str, str] = {auth_header: "***"} if self.token else {}
+        request_headers: dict[str, str] = {}
+        if self.token:
+            request_headers["authorization"] = "***"
+            if self.api == "anthropic":
+                request_headers["x-api-key"] = "***"
         request_headers = merge_headers(request_headers, self.headers)
         request: dict[str, Any] = {
             "method": method,
@@ -107,6 +110,10 @@ class HttpTransport:
                 headers["anthropic-version"] = ANTHROPIC_VERSION
                 if self.token:
                     headers["x-api-key"] = self.token
+                    # Some OpenAI-compatible gateways accept Anthropic
+                    # Messages only with Bearer auth; native Anthropic uses
+                    # x-api-key. Send both so either contract works.
+                    headers["Authorization"] = f"Bearer {self.token}"
             elif self.token:
                 headers["Authorization"] = f"Bearer {self.token}"
             # Custom headers come last so an explicit provider header wins
