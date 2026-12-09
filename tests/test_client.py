@@ -247,8 +247,20 @@ async def test_stream_without_completion_marker_is_a_loss():
             await c.chat("m", [{"role": "user", "content": "hi"}], stream=True)
 
 
-async def test_stream_malformed_frame_is_a_loss():
-    async with _stream_client(b"data: not json\n\n", b"data: [DONE]\n\n") as c:
+@pytest.mark.parametrize(
+    ("api", "terminal"),
+    [
+        ("openai", b"data: [DONE]\n\n"),
+        ("anthropic", b'data: {"type":"message_stop"}\n\n'),
+        (
+            "responses",
+            b'data: {"type":"response.completed","response":{"status":"completed",'
+            b'"output":[]}}\n\n',
+        ),
+    ],
+)
+async def test_stream_malformed_frame_is_a_loss(api, terminal):
+    async with _stream_client(b"data: not json\n\n", terminal, api=api) as c:
         with pytest.raises(RequestError, match="malformed"):
             await c.chat("m", [{"role": "user", "content": "hi"}], stream=True)
 
@@ -295,6 +307,20 @@ async def test_stream_e2e_includes_stream_tail(api):
         res = await c.chat("m", [{"role": "user", "content": "hi"}], stream=True)
     assert res.content == "pong"
     assert res.e2e_ms is not None and res.e2e_ms >= 150
+
+
+@pytest.mark.parametrize("api", ["openai", "anthropic", "responses"])
+async def test_stream_exchange_is_recorded_exactly_once(api):
+    dumps: list[dict] = []
+    async with _stream_client(*_TAIL_CHUNKS[api], api=api) as c:
+        c._dump = dumps.append
+        res = await c.chat("m", [{"role": "user", "content": "hi"}], stream=True)
+    assert res.content == "pong"
+    assert len(dumps) == 1
+    response = dumps[0]["response"]
+    assert response["status"] == 200
+    assert "data:" in response["body_raw"]
+    assert response["body"]
 
 
 _MULTILINE_CHUNKS = {
@@ -438,13 +464,24 @@ async def test_anthropic_ttft_counts_redacted_thinking_payload():
     assert res.ttft_ms is not None
 
 
-async def test_timeout_is_a_total_deadline():
+@pytest.mark.parametrize(
+    ("api", "chunk"),
+    [
+        ("openai", b'data: {"choices":[]}\n\n'),
+        ("anthropic", b'data: {"type":"ping"}\n\n'),
+        ("responses", b'data: {"type":"response.created","response":{}}\n\n'),
+    ],
+)
+async def test_timeout_is_a_total_deadline(api, chunk):
     # Each gap stays below the per-read timeout, but the two chunks together
     # exceed the total deadline: a trickle must not keep the request alive.
-    chunk = b'data: {"choices":[]}\n\n'
-    async with _stream_client(chunk, chunk, delay=0.1, timeout=0.15) as c:
+    dumps: list[dict] = []
+    async with _stream_client(chunk, chunk, delay=0.1, timeout=0.15, api=api) as c:
+        c._dump = dumps.append
         with pytest.raises(RequestError, match="timeout after"):
             await c.chat("m", [{"role": "user", "content": "hi"}], stream=True)
+    assert len(dumps) == 1
+    assert dumps[0]["note"] == "timeout after 0.15s"
 
 
 async def test_request_timeout_is_a_total_deadline():
@@ -454,10 +491,11 @@ async def test_request_timeout_is_a_total_deadline():
             await c.models()
 
 
-async def test_error_body_keeps_bounded_tail():
+@pytest.mark.parametrize("api", ["openai", "anthropic", "responses"])
+async def test_error_body_keeps_bounded_tail(api):
     body = b"x" * (ERROR_BODY_LIMIT + 1000) + b"tail"
     seen: list[dict] = []
-    async with _stream_client(body, status=400) as c:
+    async with _stream_client(body, status=400, api=api) as c:
         c._dump = seen.append
         with pytest.raises(RequestError) as exc_info:
             await c.chat("m", [{"role": "user", "content": "hi"}], stream=True)
@@ -468,6 +506,7 @@ async def test_error_body_keeps_bounded_tail():
     assert seen
     assert seen[0]["response"]["body_raw"].endswith("tail")
     assert "truncated 1004 bytes" in seen[0]["response"]["body_raw"]
+    assert seen[0]["response"]["body"] is None  # an HTTP error, not an empty SSE stream
 
 
 async def test_non_stream_error_body_keeps_bounded_tail():
@@ -1272,7 +1311,8 @@ async def test_models_list_error():
             await c.models()
 
 
-async def test_connection_error():
-    async with LLMClient("http://127.0.0.1:1/v1", timeout=1.0) as c:
+@pytest.mark.parametrize("api", ["openai", "anthropic", "responses"])
+async def test_connection_error(api):
+    async with LLMClient("http://127.0.0.1:1/v1", timeout=1.0, api=api) as c:
         with pytest.raises(RequestError):
             await c.chat("m", [{"role": "user", "content": "hi"}], stream=True)

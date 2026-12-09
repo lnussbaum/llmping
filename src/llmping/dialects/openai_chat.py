@@ -2,14 +2,10 @@
 
 from __future__ import annotations
 
-import asyncio
 import time
 from typing import Any
 
-import httpx
-
 from llmping.models import ChatResult, RequestError, ToolCall, Usage, int_or_none
-from llmping.sse import iter_events
 from llmping.transport import HttpTransport
 
 
@@ -81,123 +77,75 @@ async def chat_stream(payload: dict, transport: HttpTransport) -> ChatResult:
     first_token_t: float | None = None
     tool_acc: dict[int, dict[str, Any]] = {}
     t0 = time.perf_counter()
-    http = await transport._get_client()
-    raw_lines: list[str] = []
     frames: list[Any] = []
-    status = 200
-    resp_headers: dict[str, str] = {}
     # A reply is complete only with [DONE] or a finish_reason; EOF with
     # neither is a truncated stream (a healthy-looking ghost reply).
     saw_done = False
     saw_finish = False
     malformed = False
-    try:
-        async with (
-            asyncio.timeout(transport.timeout),
-            http.stream("POST", "/chat/completions", json=payload) as resp,
-        ):
-            status = resp.status_code
-            resp_headers = dict(resp.headers)
-            if resp.status_code >= 400:
-                body = await transport._error_body(resp)
-                transport._record_exchange("/chat/completions", payload, status, resp_headers, body)
-                raise RequestError(f"HTTP {resp.status_code}: {body}", status=resp.status_code)
-            async for frame in iter_events(
-                resp.aiter_lines(),
-                on_line=raw_lines.append if transport._dump is not None else None,
-            ):
-                now = time.perf_counter()
-                data_str = frame.text
-                if data_str == "[DONE]":
-                    saw_done = True
-                    if transport._dump is not None:
-                        frames.append("[DONE]")
-                    break
-                chunk = frame.value
-                if frame.malformed:
-                    malformed = True
-                    if transport._dump is not None:
-                        frames.append(chunk)
-                    continue
+    async with transport._stream_events("/chat/completions", payload, frames) as (events, trace):
+        async for frame in events:
+            now = time.perf_counter()
+            data_str = frame.text
+            if data_str == "[DONE]":
+                saw_done = True
+                if transport._dump is not None:
+                    frames.append("[DONE]")
+                break
+            chunk = frame.value
+            if frame.malformed:
+                malformed = True
                 if transport._dump is not None:
                     frames.append(chunk)
+                continue
+            if transport._dump is not None:
+                frames.append(chunk)
 
-                usage = _parse_usage(chunk.get("usage"))
-                if usage:
-                    result.usage = usage
-                    result.usage_source = "server"
-                for choice in chunk.get("choices") or []:
-                    delta = choice.get("delta") or {}
-                    if choice.get("finish_reason"):
-                        result.finish_reason = choice["finish_reason"]
-                        saw_finish = True
-                    content = delta.get("content")
-                    if content:
-                        result.content += content
-                        if first_token_t is None:
-                            first_token_t = now
-                    rc = delta.get("reasoning_content") or delta.get("reasoning")
-                    if "reasoning_content" in delta or "reasoning" in delta:
-                        # channel presence — even empty — marks thinking mode
-                        result.reasoning_channel = True
-                    if rc:
-                        result.reasoning_content += rc
-                        if first_token_t is None:
-                            first_token_t = now
-                    for tc in delta.get("tool_calls") or []:
-                        idx = tc.get("index", 0)
-                        acc = tool_acc.setdefault(idx, {"id": None, "name": "", "args": []})
-                        if tc.get("id"):
-                            acc["id"] = tc["id"]
-                        fn = tc.get("function") or {}
-                        if fn.get("name"):
-                            acc["name"] = fn["name"]
-                        if fn.get("arguments"):
-                            acc["args"].append(fn["arguments"])
-                        has_tool_payload = bool(
-                            tc.get("id") or fn.get("name") or fn.get("arguments")
-                        )
-                        if has_tool_payload and first_token_t is None:
-                            first_token_t = now
-        end_t = time.perf_counter()
-        transport._record_exchange(
-            "/chat/completions",
-            payload,
-            status,
-            resp_headers,
-            "\n".join(raw_lines),
-            decoded=frames,
-        )
-        # Recorded first so --dump-traffic still has the broken exchange.
-        if malformed:
-            raise RequestError("malformed SSE data frame")
-        if not saw_done and not saw_finish:
-            raise RequestError("stream ended without [DONE] or finish_reason")
-    except (httpx.TimeoutException, TimeoutError) as e:
-        transport._record_exchange(
-            "/chat/completions",
-            payload,
-            status,
-            resp_headers,
-            "\n".join(raw_lines),
-            decoded=frames,
-            note=f"timeout after {transport.timeout}s",
-        )
-        raise RequestError(f"timeout after {transport.timeout}s") from e
-    except httpx.HTTPError as e:
-        transport._record_exchange(
-            "/chat/completions",
-            payload,
-            status,
-            resp_headers,
-            "\n".join(raw_lines),
-            decoded=frames,
-            note=f"{type(e).__name__}: {e}",
-        )
-        raise RequestError(f"{type(e).__name__}: {e}") from e
+            usage = _parse_usage(chunk.get("usage"))
+            if usage:
+                result.usage = usage
+                result.usage_source = "server"
+            for choice in chunk.get("choices") or []:
+                delta = choice.get("delta") or {}
+                if choice.get("finish_reason"):
+                    result.finish_reason = choice["finish_reason"]
+                    saw_finish = True
+                content = delta.get("content")
+                if content:
+                    result.content += content
+                    if first_token_t is None:
+                        first_token_t = now
+                rc = delta.get("reasoning_content") or delta.get("reasoning")
+                if "reasoning_content" in delta or "reasoning" in delta:
+                    # channel presence — even empty — marks thinking mode
+                    result.reasoning_channel = True
+                if rc:
+                    result.reasoning_content += rc
+                    if first_token_t is None:
+                        first_token_t = now
+                for tc in delta.get("tool_calls") or []:
+                    idx = tc.get("index", 0)
+                    acc = tool_acc.setdefault(idx, {"id": None, "name": "", "args": []})
+                    if tc.get("id"):
+                        acc["id"] = tc["id"]
+                    fn = tc.get("function") or {}
+                    if fn.get("name"):
+                        acc["name"] = fn["name"]
+                    if fn.get("arguments"):
+                        acc["args"].append(fn["arguments"])
+                    has_tool_payload = bool(tc.get("id") or fn.get("name") or fn.get("arguments"))
+                    if has_tool_payload and first_token_t is None:
+                        first_token_t = now
 
+    # Transport finalizes the exchange before protocol errors are raised.
+    if malformed:
+        raise RequestError("malformed SSE data frame")
+    if not saw_done and not saw_finish:
+        raise RequestError("stream ended without [DONE] or finish_reason")
+
+    assert trace.end_t is not None
     result.ttft_ms = (first_token_t - t0) * 1000 if first_token_t is not None else None
-    result.e2e_ms = (end_t - t0) * 1000
+    result.e2e_ms = (trace.end_t - t0) * 1000
     result.tool_calls = [
         ToolCall(id=a["id"], name=a["name"], arguments="".join(a["args"]))
         for _, a in sorted(tool_acc.items())

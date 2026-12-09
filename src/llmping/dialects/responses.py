@@ -2,15 +2,11 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import time
 from typing import Any
 
-import httpx
-
 from llmping.models import ChatResult, RequestError, ToolCall, Usage, int_or_none
-from llmping.sse import iter_events
 from llmping.transport import HttpTransport
 
 
@@ -242,162 +238,120 @@ async def chat_stream(request: dict, transport: HttpTransport) -> ChatResult:
     result = ChatResult(streamed=True)
     first_token_t: float | None = None
     t0 = time.perf_counter()
-    http = await transport._get_client()
-    raw_lines: list[str] = []
     frames: list[Any] = []
-    status = 200
-    resp_headers: dict[str, str] = {}
     # Only response.completed/incomplete/failed establishes completion;
     # an OpenAI-chat-style [DONE] is merely tolerated after one of those.
     saw_done = False
     malformed = False
     stream_error: str | None = None
-    try:
-        async with (
-            asyncio.timeout(transport.timeout),
-            http.stream("POST", "/responses", json=request) as resp,
-        ):
-            status = resp.status_code
-            resp_headers = dict(resp.headers)
-            if resp.status_code >= 400:
-                body = await transport._error_body(resp)
-                transport._record_exchange("/responses", request, status, resp_headers, body)
-                raise RequestError(f"HTTP {resp.status_code}: {body}", status=resp.status_code)
-            async for frame in iter_events(
-                resp.aiter_lines(),
-                on_line=raw_lines.append if transport._dump is not None else None,
-            ):
-                now = time.perf_counter()
-                data_str = frame.text
-                if data_str == "[DONE]":
-                    # Proxy compatibility only: [DONE] is not a Responses
-                    # terminal event and must not make a truncated reply ok.
-                    break
-                event = frame.value
-                if frame.malformed:
-                    malformed = True
-                    if transport._dump is not None:
-                        frames.append(event)
-                    continue
+    async with transport._stream_events("/responses", request, frames) as (events, trace):
+        async for frame in events:
+            now = time.perf_counter()
+            data_str = frame.text
+            if data_str == "[DONE]":
+                # Proxy compatibility only: [DONE] is not a Responses
+                # terminal event and must not make a truncated reply ok.
+                break
+            event = frame.value
+            if frame.malformed:
+                malformed = True
                 if transport._dump is not None:
                     frames.append(event)
-                kind = event.get("type")
-                if kind == "response.output_item.added":
-                    item = event.get("item") or {}
-                    if item.get("type") == "reasoning":
-                        result.reasoning_channel = True
-                    if first_token_t is None and _responses_item_has_output(item):
-                        first_token_t = now
-                elif kind in ("response.output_text.delta", "response.refusal.delta"):
-                    delta = event.get("delta") or ""
-                    result.content += delta
-                    if delta and first_token_t is None:
-                        first_token_t = now
-                elif kind in (
-                    "response.reasoning_summary_text.delta",
-                    "response.reasoning_text.delta",
-                ):
-                    delta = event.get("delta") or ""
-                    result.reasoning_content += delta
+                continue
+            if transport._dump is not None:
+                frames.append(event)
+            kind = event.get("type")
+            if kind == "response.output_item.added":
+                item = event.get("item") or {}
+                if item.get("type") == "reasoning":
                     result.reasoning_channel = True
-                    if delta and first_token_t is None:
-                        first_token_t = now
-                elif kind == "response.function_call_arguments.delta":
-                    if event.get("delta") and first_token_t is None:
-                        first_token_t = now
-                elif kind == "response.output_item.done":
-                    item = event.get("item") or {}
-                    if item.get("type") == "function_call":
-                        result.tool_calls.append(
-                            ToolCall(
-                                id=item.get("call_id") or item.get("id"),
-                                name=item.get("name") or "",
-                                arguments=_responses_arguments(item.get("arguments")),
-                            )
+                if first_token_t is None and _responses_item_has_output(item):
+                    first_token_t = now
+            elif kind in ("response.output_text.delta", "response.refusal.delta"):
+                delta = event.get("delta") or ""
+                result.content += delta
+                if delta and first_token_t is None:
+                    first_token_t = now
+            elif kind in (
+                "response.reasoning_summary_text.delta",
+                "response.reasoning_text.delta",
+            ):
+                delta = event.get("delta") or ""
+                result.reasoning_content += delta
+                result.reasoning_channel = True
+                if delta and first_token_t is None:
+                    first_token_t = now
+            elif kind == "response.function_call_arguments.delta":
+                if event.get("delta") and first_token_t is None:
+                    first_token_t = now
+            elif kind == "response.output_item.done":
+                item = event.get("item") or {}
+                if item.get("type") == "function_call":
+                    result.tool_calls.append(
+                        ToolCall(
+                            id=item.get("call_id") or item.get("id"),
+                            name=item.get("name") or "",
+                            arguments=_responses_arguments(item.get("arguments")),
                         )
-                    if first_token_t is None and _responses_item_has_output(item):
-                        first_token_t = now
-                elif kind in (
-                    "response.completed",
-                    "response.incomplete",
-                    "response.failed",
-                ):
-                    saw_done = True
-                    response = event.get("response") or {}
-                    _merge_responses_usage(result, response.get("usage"))
-                    if response.get("status"):
-                        result.finish_reason = response["status"]
-                    if kind == "response.failed":
-                        err = response.get("error") or {}
-                        stream_error = err.get("message") or "responses stream failed"
-                    elif kind == "response.incomplete":
-                        details = response.get("incomplete_details") or {}
-                        reason = details.get("reason") if isinstance(details, dict) else None
-                        stream_error = (
-                            f"responses stream incomplete: {reason}"
-                            if reason
-                            else "responses stream incomplete"
-                        )
-                    # The completed response carries the full output. Fill
-                    # any gap a stream that only sent item/done events left,
-                    # without duplicating text that already arrived as deltas.
-                    output = response.get("output") or []
-                    fallback = ChatResult()
-                    _parse_responses_output(fallback, output)
-                    has_output = bool(fallback.content or fallback.reasoning_content) or any(
-                        _responses_item_has_output(item) for item in output
                     )
-                    if first_token_t is None and has_output:
-                        first_token_t = now
-                    if not result.content:
-                        result.content = fallback.content
-                    if not result.reasoning_content:
-                        result.reasoning_content = fallback.reasoning_content
-                    if not result.tool_calls:
-                        result.tool_calls = fallback.tool_calls
-                    result.reasoning_channel = (
-                        result.reasoning_channel or fallback.reasoning_channel
+                if first_token_t is None and _responses_item_has_output(item):
+                    first_token_t = now
+            elif kind in (
+                "response.completed",
+                "response.incomplete",
+                "response.failed",
+            ):
+                saw_done = True
+                response = event.get("response") or {}
+                _merge_responses_usage(result, response.get("usage"))
+                if response.get("status"):
+                    result.finish_reason = response["status"]
+                if kind == "response.failed":
+                    err = response.get("error") or {}
+                    stream_error = err.get("message") or "responses stream failed"
+                elif kind == "response.incomplete":
+                    details = response.get("incomplete_details") or {}
+                    reason = details.get("reason") if isinstance(details, dict) else None
+                    stream_error = (
+                        f"responses stream incomplete: {reason}"
+                        if reason
+                        else "responses stream incomplete"
                     )
-                elif kind == "error":
-                    # Responses error events carry message/code/param at the
-                    # top level. Retain nested-error compatibility for proxies.
-                    err = event.get("error") or {}
-                    nested = err.get("message") if isinstance(err, dict) else None
-                    stream_error = event.get("message") or nested or "responses stream error"
-                    break
-        end_t = time.perf_counter()
-        transport._record_exchange(
-            "/responses", request, status, resp_headers, "\n".join(raw_lines), decoded=frames
-        )
-        if malformed:
-            raise RequestError("malformed SSE data frame")
-        if stream_error is not None:
-            raise RequestError(stream_error)
-        if not saw_done:
-            raise RequestError("stream ended without response.completed")
-    except (httpx.TimeoutException, TimeoutError) as e:
-        transport._record_exchange(
-            "/responses",
-            request,
-            status,
-            resp_headers,
-            "\n".join(raw_lines),
-            decoded=frames,
-            note=f"timeout after {transport.timeout}s",
-        )
-        raise RequestError(f"timeout after {transport.timeout}s") from e
-    except httpx.HTTPError as e:
-        transport._record_exchange(
-            "/responses",
-            request,
-            status,
-            resp_headers,
-            "\n".join(raw_lines),
-            decoded=frames,
-            note=f"{type(e).__name__}: {e}",
-        )
-        raise RequestError(f"{type(e).__name__}: {e}") from e
+                # The completed response carries the full output. Fill
+                # any gap a stream that only sent item/done events left,
+                # without duplicating text that already arrived as deltas.
+                output = response.get("output") or []
+                fallback = ChatResult()
+                _parse_responses_output(fallback, output)
+                has_output = bool(fallback.content or fallback.reasoning_content) or any(
+                    _responses_item_has_output(item) for item in output
+                )
+                if first_token_t is None and has_output:
+                    first_token_t = now
+                if not result.content:
+                    result.content = fallback.content
+                if not result.reasoning_content:
+                    result.reasoning_content = fallback.reasoning_content
+                if not result.tool_calls:
+                    result.tool_calls = fallback.tool_calls
+                result.reasoning_channel = result.reasoning_channel or fallback.reasoning_channel
+            elif kind == "error":
+                # Responses error events carry message/code/param at the
+                # top level. Retain nested-error compatibility for proxies.
+                err = event.get("error") or {}
+                nested = err.get("message") if isinstance(err, dict) else None
+                stream_error = event.get("message") or nested or "responses stream error"
+                break
 
+    # Transport finalizes the exchange before protocol errors are raised.
+    if malformed:
+        raise RequestError("malformed SSE data frame")
+    if stream_error is not None:
+        raise RequestError(stream_error)
+    if not saw_done:
+        raise RequestError("stream ended without response.completed")
+
+    assert trace.end_t is not None
     result.ttft_ms = (first_token_t - t0) * 1000 if first_token_t is not None else None
-    result.e2e_ms = (end_t - t0) * 1000
+    result.e2e_ms = (trace.end_t - t0) * 1000
     return result

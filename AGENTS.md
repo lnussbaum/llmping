@@ -11,11 +11,13 @@ actually wired and the conventions to keep.
   (typer app) — **single command, no subcommand**
   (`invoke_without_command` callback; the app *is* the command).
 - `client.py` is the stable public `LLMClient` façade. `transport.py` owns
-  httpx/auth/deadlines/exchange recording, `models.py` the shared result
-  types, `headers.py` case-insensitive header merging, `sse.py` shared SSE
-  event reassembly, and `dialects/` the three wire implementations.
-  `LLMClient(..., http_transport=...)` is the test seam; existing
-  `llmping.client` type imports remain valid.
+  httpx/auth/deadlines/streaming envelopes/exchange recording, `models.py`
+  the shared result types, `headers.py` case-insensitive header merging,
+  `sse.py` shared SSE event reassembly, and `dialects/` the three wire
+  implementations. Dialects retain event/terminal/usage/tool/TTFT policy;
+  transport finalizes each exchange exactly once. `LLMClient(...,
+  http_transport=...)` is the test seam; existing `llmping.client` type
+  imports remain valid.
 - `tests/mockserver/` is the testing backbone: tests hit it as a *real* HTTP
   server (uvicorn in a thread, see `tests/conftest.py`), on an ephemeral
   port. It must stay deterministic and GPU-free. It lives in `tests/`, not

@@ -2,15 +2,11 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import time
 from typing import Any
 
-import httpx
-
 from llmping.models import ChatResult, RequestError, ToolCall, Usage, int_or_none
-from llmping.sse import iter_events
 from llmping.transport import HttpTransport
 
 
@@ -228,150 +224,110 @@ async def chat_stream(request: dict, transport: HttpTransport) -> ChatResult:
     result = ChatResult(streamed=True)
     first_token_t: float | None = None
     t0 = time.perf_counter()
-    http = await transport._get_client()
-    raw_lines: list[str] = []
     frames: list[Any] = []
-    status = 200
-    resp_headers: dict[str, str] = {}
     saw_stop = False
     malformed = False
     stream_error: str | None = None
     blocks: dict[int, dict[str, Any]] = {}
-    try:
-        async with (
-            asyncio.timeout(transport.timeout),
-            http.stream("POST", "/messages", json=request) as resp,
-        ):
-            status = resp.status_code
-            resp_headers = dict(resp.headers)
-            if resp.status_code >= 400:
-                body = await transport._error_body(resp)
-                transport._record_exchange("/messages", request, status, resp_headers, body)
-                raise RequestError(f"HTTP {resp.status_code}: {body}", status=resp.status_code)
-            async for frame in iter_events(
-                resp.aiter_lines(),
-                on_line=raw_lines.append if transport._dump is not None else None,
-            ):
-                now = time.perf_counter()
-                event = frame.value
-                if frame.malformed:
-                    malformed = True
-                    if transport._dump is not None:
-                        frames.append(event)
-                    continue
+    async with transport._stream_events("/messages", request, frames) as (events, trace):
+        async for frame in events:
+            now = time.perf_counter()
+            event = frame.value
+            if frame.malformed:
+                malformed = True
                 if transport._dump is not None:
                     frames.append(event)
-                kind = event.get("type")
-                if kind == "message_start":
-                    message = event.get("message") or {}
-                    _merge_usage(result, message.get("usage"))
-                elif kind == "content_block_start":
-                    index = event.get("index", 0)
-                    block = event.get("content_block") or {}
-                    btype = block.get("type")
-                    state: dict[str, Any] = {"type": btype}
-                    if btype == "tool_use":
-                        state["id"] = block.get("id")
-                        state["name"] = block.get("name") or ""
-                        state["args"] = ""
-                    blocks[index] = state
-                    if btype in ("thinking", "redacted_thinking"):
-                        result.reasoning_channel = True
-                    has_output = (
-                        (btype == "tool_use" and bool(block.get("name") or block.get("id")))
-                        or (btype == "text" and bool(block.get("text")))
-                        or (btype == "thinking" and bool(block.get("thinking")))
-                        or (btype == "redacted_thinking" and bool(block.get("data")))
-                    )
-                    if has_output and first_token_t is None:
-                        first_token_t = now
-                elif kind == "content_block_delta":
-                    index = event.get("index", 0)
-                    delta = event.get("delta") or {}
-                    dtype = delta.get("type")
-                    state = blocks.setdefault(index, {"type": "text"})
-                    has_output = False
-                    if dtype == "text_delta":
-                        text = delta.get("text") or ""
-                        state["text"] = state.get("text", "") + text
-                        result.content += text
-                        has_output = bool(text)
-                    elif dtype == "thinking_delta":
-                        text = delta.get("thinking") or ""
-                        state["thinking"] = state.get("thinking", "") + text
-                        result.reasoning_content += text
-                        result.reasoning_channel = True
-                        has_output = bool(text)
-                    elif dtype == "signature_delta":
-                        state["signature"] = delta.get("signature")
-                    elif dtype == "input_json_delta":
-                        partial = delta.get("partial_json") or ""
-                        state["args"] = state.get("args", "") + partial
-                        has_output = bool(partial)
-                    if has_output and first_token_t is None:
-                        first_token_t = now
-                elif kind == "content_block_stop":
-                    index = event.get("index", 0)
-                    stopped = blocks.get(index)
-                    if stopped and stopped.get("type") == "tool_use":
-                        raw_args = stopped.get("args") or "{}"
-                        try:
-                            args = json.loads(raw_args)
-                        except json.JSONDecodeError:
-                            args = {}
-                        if not isinstance(args, dict):
-                            args = {}
-                        result.tool_calls.append(
-                            ToolCall(
-                                id=stopped.get("id"),
-                                name=stopped.get("name") or "",
-                                arguments=json.dumps(args),
-                            )
+                continue
+            if transport._dump is not None:
+                frames.append(event)
+            kind = event.get("type")
+            if kind == "message_start":
+                message = event.get("message") or {}
+                _merge_usage(result, message.get("usage"))
+            elif kind == "content_block_start":
+                index = event.get("index", 0)
+                block = event.get("content_block") or {}
+                btype = block.get("type")
+                state: dict[str, Any] = {"type": btype}
+                if btype == "tool_use":
+                    state["id"] = block.get("id")
+                    state["name"] = block.get("name") or ""
+                    state["args"] = ""
+                blocks[index] = state
+                if btype in ("thinking", "redacted_thinking"):
+                    result.reasoning_channel = True
+                has_output = (
+                    (btype == "tool_use" and bool(block.get("name") or block.get("id")))
+                    or (btype == "text" and bool(block.get("text")))
+                    or (btype == "thinking" and bool(block.get("thinking")))
+                    or (btype == "redacted_thinking" and bool(block.get("data")))
+                )
+                if has_output and first_token_t is None:
+                    first_token_t = now
+            elif kind == "content_block_delta":
+                index = event.get("index", 0)
+                delta = event.get("delta") or {}
+                dtype = delta.get("type")
+                state = blocks.setdefault(index, {"type": "text"})
+                has_output = False
+                if dtype == "text_delta":
+                    text = delta.get("text") or ""
+                    state["text"] = state.get("text", "") + text
+                    result.content += text
+                    has_output = bool(text)
+                elif dtype == "thinking_delta":
+                    text = delta.get("thinking") or ""
+                    state["thinking"] = state.get("thinking", "") + text
+                    result.reasoning_content += text
+                    result.reasoning_channel = True
+                    has_output = bool(text)
+                elif dtype == "signature_delta":
+                    state["signature"] = delta.get("signature")
+                elif dtype == "input_json_delta":
+                    partial = delta.get("partial_json") or ""
+                    state["args"] = state.get("args", "") + partial
+                    has_output = bool(partial)
+                if has_output and first_token_t is None:
+                    first_token_t = now
+            elif kind == "content_block_stop":
+                index = event.get("index", 0)
+                stopped = blocks.get(index)
+                if stopped and stopped.get("type") == "tool_use":
+                    raw_args = stopped.get("args") or "{}"
+                    try:
+                        args = json.loads(raw_args)
+                    except json.JSONDecodeError:
+                        args = {}
+                    if not isinstance(args, dict):
+                        args = {}
+                    result.tool_calls.append(
+                        ToolCall(
+                            id=stopped.get("id"),
+                            name=stopped.get("name") or "",
+                            arguments=json.dumps(args),
                         )
-                elif kind == "message_delta":
-                    delta = event.get("delta") or {}
-                    if delta.get("stop_reason"):
-                        result.finish_reason = delta["stop_reason"]
-                    _merge_usage(result, event.get("usage"))
-                elif kind == "message_stop":
-                    saw_stop = True
-                elif kind == "error":
-                    err = event.get("error") or {}
-                    stream_error = err.get("message") or "anthropic stream error"
-                    break
-        end_t = time.perf_counter()
-        transport._record_exchange(
-            "/messages", request, status, resp_headers, "\n".join(raw_lines), decoded=frames
-        )
-        if malformed:
-            raise RequestError("malformed SSE data frame")
-        if stream_error is not None:
-            raise RequestError(stream_error)
-        if not saw_stop:
-            raise RequestError("stream ended without message_stop")
-    except (httpx.TimeoutException, TimeoutError) as e:
-        transport._record_exchange(
-            "/messages",
-            request,
-            status,
-            resp_headers,
-            "\n".join(raw_lines),
-            decoded=frames,
-            note=f"timeout after {transport.timeout}s",
-        )
-        raise RequestError(f"timeout after {transport.timeout}s") from e
-    except httpx.HTTPError as e:
-        transport._record_exchange(
-            "/messages",
-            request,
-            status,
-            resp_headers,
-            "\n".join(raw_lines),
-            decoded=frames,
-            note=f"{type(e).__name__}: {e}",
-        )
-        raise RequestError(f"{type(e).__name__}: {e}") from e
+                    )
+            elif kind == "message_delta":
+                delta = event.get("delta") or {}
+                if delta.get("stop_reason"):
+                    result.finish_reason = delta["stop_reason"]
+                _merge_usage(result, event.get("usage"))
+            elif kind == "message_stop":
+                saw_stop = True
+            elif kind == "error":
+                err = event.get("error") or {}
+                stream_error = err.get("message") or "anthropic stream error"
+                break
 
+    # Transport finalizes the exchange before protocol errors are raised.
+    if malformed:
+        raise RequestError("malformed SSE data frame")
+    if stream_error is not None:
+        raise RequestError(stream_error)
+    if not saw_stop:
+        raise RequestError("stream ended without message_stop")
+
+    assert trace.end_t is not None
     result.ttft_ms = (first_token_t - t0) * 1000 if first_token_t is not None else None
-    result.e2e_ms = (end_t - t0) * 1000
+    result.e2e_ms = (trace.end_t - t0) * 1000
     return result

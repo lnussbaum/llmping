@@ -8,7 +8,10 @@ or filesystem run-directory knowledge.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
+import time
+from collections.abc import AsyncIterator, Mapping
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from typing import Any, Literal
 
 import httpx
@@ -16,10 +19,18 @@ import httpx
 from llmping.headers import merge_headers
 from llmping.models import ExchangeSink, RequestError
 from llmping.recording import redact_headers
+from llmping.sse import DataLine, iter_events
 
 DEFAULT_TIMEOUT = 60.0
 ANTHROPIC_VERSION = "2023-06-01"
 ERROR_BODY_LIMIT = 64 * 1024
+
+
+@dataclass
+class StreamTrace:
+    """Transport timing exposed to a dialect after normal stream completion."""
+
+    end_t: float | None = None
 
 
 class HttpTransport:
@@ -169,6 +180,74 @@ class HttpTransport:
             )
             raise RequestError(f"{type(e).__name__}: {e}") from e
         return resp
+
+    @asynccontextmanager
+    async def _stream_events(
+        self, path: str, payload: dict, frames: list[Any]
+    ) -> AsyncIterator[tuple[AsyncIterator[DataLine], StreamTrace]]:
+        """Own one streaming HTTP exchange and its complete transport envelope.
+
+        The dialect consumes decoded SSE events and fills ``frames`` with its
+        desired decoded dump entries. This method owns request creation,
+        deadlines, HTTP errors, raw capture, transport exception conversion,
+        and exactly-once exchange finalization. Protocol errors are evaluated
+        by the caller after this context has finalized the exchange.
+        """
+        raw_lines: list[str] = []
+        status = 200
+        resp_headers: dict[str, str] = {}
+        trace = StreamTrace()
+        recorded = False
+
+        def record(
+            *,
+            note: str | None = None,
+            timed: bool = False,
+            body: str | None = None,
+            include_frames: bool = True,
+        ) -> None:
+            nonlocal recorded
+            if recorded:
+                return
+            if timed:
+                trace.end_t = time.perf_counter()
+            self._record_exchange(
+                path,
+                payload,
+                status,
+                resp_headers,
+                body if body is not None else "\n".join(raw_lines),
+                decoded=frames if include_frames else None,
+                note=note,
+            )
+            recorded = True
+
+        http = await self._get_client()
+        try:
+            async with (
+                asyncio.timeout(self.timeout),
+                http.stream("POST", path, json=payload) as resp,
+            ):
+                status = resp.status_code
+                resp_headers = dict(resp.headers)
+                if resp.status_code >= 400:
+                    body = await self._error_body(resp)
+                    record(body=body, include_frames=False)
+                    raise RequestError(f"HTTP {resp.status_code}: {body}", status=resp.status_code)
+                yield (
+                    iter_events(
+                        resp.aiter_lines(),
+                        on_line=raw_lines.append if self._dump is not None else None,
+                    ),
+                    trace,
+                )
+            record(timed=True)
+        except (httpx.TimeoutException, TimeoutError) as e:
+            record(note=f"timeout after {self.timeout}s")
+            raise RequestError(f"timeout after {self.timeout}s") from e
+        except httpx.HTTPError as e:
+            record(note=f"{type(e).__name__}: {e}")
+            raise RequestError(f"{type(e).__name__}: {e}") from e
 
     async def _error_body(self, resp: httpx.Response) -> str:
         """Read an error body while retaining at most ERROR_BODY_LIMIT bytes.
