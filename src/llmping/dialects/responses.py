@@ -10,7 +10,7 @@ from typing import Any
 import httpx
 
 from llmping.models import ChatResult, RequestError, ToolCall, Usage, int_or_none
-from llmping.sse import parse_data_line
+from llmping.sse import iter_events
 from llmping.transport import HttpTransport
 
 
@@ -246,16 +246,15 @@ async def chat_stream(request: dict, transport: HttpTransport) -> ChatResult:
                 body = await transport._error_body(resp)
                 transport._record_exchange("/responses", request, status, resp_headers, body)
                 raise RequestError(f"HTTP {resp.status_code}: {body}", status=resp.status_code)
-            async for line in resp.aiter_lines():
-                if transport._dump is not None:
-                    raw_lines.append(line)
+            async for frame in iter_events(
+                resp.aiter_lines(),
+                on_line=raw_lines.append if transport._dump is not None else None,
+            ):
                 now = time.perf_counter()
-                frame = parse_data_line(line)
-                if frame is None:
-                    continue
                 data_str = frame.text
-                if data_str == "[DONE]":  # tolerated; not part of the API
-                    saw_done = True
+                if data_str == "[DONE]":
+                    # Proxy compatibility only: [DONE] is not a Responses
+                    # terminal event and must not make a truncated reply ok.
                     break
                 event = frame.value
                 if frame.malformed:
