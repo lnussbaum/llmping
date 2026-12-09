@@ -322,7 +322,6 @@ async def chat_stream(request: dict, transport: HttpTransport) -> ChatResult:
                     delta = event.get("delta") or {}
                     if delta.get("stop_reason"):
                         result.finish_reason = delta["stop_reason"]
-                        saw_stop = True
                     _merge_usage(result, event.get("usage"))
                 elif kind == "message_stop":
                     saw_stop = True
