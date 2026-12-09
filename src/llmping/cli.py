@@ -39,6 +39,7 @@ from llmping.config import (
     normalize_api,
     parse_headers,
 )
+from llmping.headers import merge_headers
 from llmping.ping import ModelStats, PingStats, Sample, run_ping
 from llmping.scenario import DEFAULT_SCENARIO, SCENARIOS, ScenarioError, load_scenario
 
@@ -276,7 +277,7 @@ def _client(
     # command line leak into shell history and ps. --api only overrides the
     # wire protocol, never the endpoint or the token. --header is an
     # explicit, repeated opt-in; CLI values win over YAML `headers:`.
-    merged = {**prov.headers, **(headers or {})}
+    merged = merge_headers(prov.headers, headers or {})
     return LLMClient(
         prov.base_url,
         prov.token,

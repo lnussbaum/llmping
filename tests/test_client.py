@@ -102,6 +102,39 @@ async def test_chat_custom_headers():
     assert seen["authorization"] == "Bearer tok"
 
 
+async def test_custom_authorization_overrides_builtin_case_insensitively():
+    seen: httpx.Headers | None = None
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal seen
+        seen = request.headers
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {"message": {"content": "pong"}, "finish_reason": "stop"},
+                ]
+            },
+        )
+
+    dumps: list[dict] = []
+    client = LLMClient(
+        "http://stub/v1",
+        "tok",
+        headers={"authorization": "custom"},
+        dump_exchange=dumps.append,
+        http_transport=httpx.MockTransport(handler),
+    )
+    async with client:
+        await client.chat("m", [{"role": "user", "content": "hi"}])
+
+    assert seen is not None
+    assert seen.get_list("authorization") == ["custom"]
+    dumped_headers = dumps[0]["request"]["headers"]
+    assert sum(name.lower() == "authorization" for name in dumped_headers) == 1
+    assert dumped_headers["authorization"] == "***"
+
+
 async def test_chat_stream_ground_truth_timing(mock_server):
     async with LLMClient(mock_server.base_url, "tok") as c:
         res = await c.chat(
@@ -958,6 +991,65 @@ async def test_reasoning_effort_extra_body_wins(mock_server):
             extra_body={"reasoning_effort": "low"},
         )
     assert dumps[0]["request"]["body"]["reasoning_effort"] == "low"
+
+
+async def test_responses_native_extra_body_overrides_derived_fields(mock_server):
+    dumps: list[dict] = []
+    async with LLMClient(
+        mock_server.base_url, "tok", api="responses", dump_exchange=dumps.append
+    ) as c:
+        await c.chat(
+            "m",
+            [{"role": "system", "content": "sys"}, {"role": "user", "content": "hi"}],
+            max_tokens=64,
+            reasoning_effort="high",
+            extra_body={
+                "input": "Reply with the single word: pong.",
+                "max_output_tokens": 16,
+                "instructions": "custom",
+                "reasoning": {"effort": "low", "summary": "auto"},
+            },
+        )
+    body = dumps[0]["request"]["body"]
+    assert body["input"] == "Reply with the single word: pong."
+    assert body["max_output_tokens"] == 16
+    assert body["instructions"] == "custom"
+    assert body["reasoning"] == {"effort": "low", "summary": "auto"}
+
+
+async def test_anthropic_native_extra_body_overrides_derived_fields(mock_server):
+    dumps: list[dict] = []
+    async with LLMClient(
+        mock_server.base_url, "tok", api="anthropic", dump_exchange=dumps.append
+    ) as c:
+        await c.chat(
+            "m",
+            [{"role": "system", "content": "sys"}, {"role": "user", "content": "hi"}],
+            reasoning_effort="high",
+            extra_body={
+                "system": "custom",
+                "output_config": {"effort": "low", "custom": 1},
+            },
+        )
+    body = dumps[0]["request"]["body"]
+    assert body["system"] == "custom"
+    assert body["output_config"] == {"effort": "low", "custom": 1}
+
+
+async def test_openai_extra_body_stream_options_wins(mock_server):
+    dumps: list[dict] = []
+    async with LLMClient(mock_server.base_url, "tok", dump_exchange=dumps.append) as c:
+        await c.chat(
+            "m",
+            [{"role": "user", "content": "Reply with the single word: pong."}],
+            stream=True,
+            stream_options={"include_usage": True},
+            extra_body={"stream_options": {"include_usage": False, "custom": 1}},
+        )
+    assert dumps[0]["request"]["body"]["stream_options"] == {
+        "include_usage": False,
+        "custom": 1,
+    }
 
 
 async def test_models_list_error():

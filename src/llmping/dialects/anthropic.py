@@ -83,7 +83,11 @@ def _anthropic_request(payload: dict[str, Any]) -> dict[str, Any]:
         "max_tokens": payload.get("max_tokens") or payload.get("max_completion_tokens") or 4096,
         "stream": bool(payload.get("stream")),
     }
-    if system_parts:
+    if payload.get("system") is not None:
+        # A native Messages field supplied through extra_body wins over the
+        # system prompt derived from the canonical conversation.
+        request["system"] = payload["system"]
+    elif system_parts:
         request["system"] = "\n\n".join(system_parts)
     tools = payload.get("tools")
     if tools is not None:
@@ -122,7 +126,9 @@ def _anthropic_request(payload: dict[str, Any]) -> dict[str, Any]:
     if effort is not None:
         existing = request.get("output_config")
         request["output_config"] = (
-            {**existing, "effort": effort} if isinstance(existing, dict) else {"effort": effort}
+            # Native extra_body values, including a nested effort, win over
+            # the dedicated flag while unrelated native options survive.
+            {"effort": effort, **existing} if isinstance(existing, dict) else {"effort": effort}
         )
     # Preserve fields arriving through --extra-body (e.g. top_p) while
     # dropping the OpenAI-only knobs Anthropic would reject.

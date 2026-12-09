@@ -12,9 +12,10 @@ actually wired and the conventions to keep.
   (`invoke_without_command` callback; the app *is* the command).
 - `client.py` is the stable public `LLMClient` façade. `transport.py` owns
   httpx/auth/deadlines/exchange recording, `models.py` the shared result
-  types, `sse.py` shared data-line decoding, and `dialects/` the three wire
-  implementations. `LLMClient(..., http_transport=...)` is the test seam;
-  existing `llmping.client` type imports remain valid.
+  types, `headers.py` case-insensitive header merging, `sse.py` shared
+  data-line decoding, and `dialects/` the three wire implementations.
+  `LLMClient(..., http_transport=...)` is the test seam; existing
+  `llmping.client` type imports remain valid.
 - `tests/mockserver/` is the testing backbone: tests hit it as a *real* HTTP
   server (uvicorn in a thread, see `tests/conftest.py`), on an ephemeral
   port. It must stay deterministic and GPU-free. It lives in `tests/`, not
@@ -69,7 +70,7 @@ entirely on the command line.
   stringified (`true` → `"true"`) so unquoted flags work; header names are
   validated as RFC 7230 tokens and values may not contain CR/LF. Custom
   headers are applied **after** the built-in auth/`anthropic-version`
-  headers, so an explicit header wins. They are recorded in
+  headers, so an explicit header wins case-insensitively. They are recorded in
   `--dump-traffic` request headers (credential-bearing names masked by
   `redact_headers`).
 - **`--header` / `-H 'Name: value'`** (repeatable) adds/overrides headers for

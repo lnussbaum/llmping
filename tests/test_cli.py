@@ -868,7 +868,7 @@ def test_header_flag_reaches_client_and_overrides_provider(tmp_path, mock_server
     pv.write_text(
         f"providers:\n  - name: mock\n    base_url: {mock_server.base_url}\n"
         "    token: sekret\n    headers:\n"
-        "      x-from-provider: yaml\n      x-both: yaml\n"
+        "      x-from-provider: yaml\n      X-Both: yaml\n"
     )
     from llmping.client import LLMClient
 

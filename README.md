@@ -129,12 +129,13 @@ overrides it, like any other payload field.
 A provider may carry extra request headers via `headers:` (a name → value
 map, sent verbatim on every request, including `--list-models`). Values are
 stringified, so unquoted YAML scalars like `true` work; an explicit header
-wins over llmping's built-in `Authorization` / `x-api-key` /
+wins case-insensitively over llmping's built-in `Authorization` / `x-api-key` /
 `anthropic-version` defaults. Names matching a credential-bearing header
 (`Authorization`, `x-api-key`, `cookie`, …) are masked in `--dump-traffic`.
 
 You can also pass headers for one run with a repeatable `--header` / `-H`
-option, which overrides the provider's `headers:` entries by name:
+option, which overrides the provider's `headers:` entries by name
+(case-insensitively):
 
 ```bash
 llmping --provider prod --model gpt-oss-120b \

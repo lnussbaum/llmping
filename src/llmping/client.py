@@ -177,9 +177,10 @@ class LLMClient:
         # proxy), and the wire format must follow it — parsing a plain
         # JSON body as SSE reports a healthy server as an empty-reply loss.
         if payload["stream"]:
-            if stream_options is None:
-                stream_options = {"include_usage": True}
-            payload["stream_options"] = stream_options
+            if "stream_options" not in payload:
+                payload["stream_options"] = (
+                    stream_options if stream_options is not None else {"include_usage": True}
+                )
             return await self._chat_stream(payload)
         return await self._chat_plain(payload)
 

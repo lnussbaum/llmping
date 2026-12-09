@@ -133,6 +133,22 @@ def test_parse_headers_cli():
     }
 
 
+def test_parse_headers_cli_case_insensitive_last_wins():
+    assert parse_headers(["X-Route: first", "x-route: second"]) == {"x-route": "second"}
+
+
+def test_providers_headers_case_insensitive_last_wins(tmp_path):
+    text = """providers:
+  - name: gated
+    base_url: https://example.fr/v1
+    headers:
+      X-Route: first
+      x-route: second
+"""
+    pc = load_providers(_write(tmp_path, text))
+    assert pc.providers[0].headers == {"x-route": "second"}
+
+
 @pytest.mark.parametrize(
     "raw, match",
     [

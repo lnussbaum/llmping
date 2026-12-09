@@ -64,16 +64,23 @@ def _responses_request(payload: dict[str, Any]) -> dict[str, Any]:
                 {"role": "user", "content": content if isinstance(content, str) else content or ""}
             )
 
+    max_output_tokens = payload.get("max_output_tokens")
+    if max_output_tokens is None:
+        max_output_tokens = (
+            payload.get("max_tokens") or payload.get("max_completion_tokens") or 4096
+        )
     request: dict[str, Any] = {
         "model": payload["model"],
-        "input": items,
-        "max_output_tokens": payload.get("max_tokens")
-        or payload.get("max_completion_tokens")
-        or 4096,
+        # Native Responses fields supplied through extra_body take
+        # precedence over values translated from the canonical chat shape.
+        "input": payload["input"] if payload.get("input") is not None else items,
+        "max_output_tokens": max_output_tokens,
         "stream": bool(payload.get("stream")),
         "store": bool(payload.get("store", False)),
     }
-    if system_parts:
+    if payload.get("instructions") is not None:
+        request["instructions"] = payload["instructions"]
+    elif system_parts:
         request["instructions"] = "\n\n".join(system_parts)
     tools = payload.get("tools")
     if tools is not None:
@@ -106,7 +113,9 @@ def _responses_request(payload: dict[str, Any]) -> dict[str, Any]:
     if effort is not None:
         existing = request.get("reasoning")
         request["reasoning"] = (
-            {**existing, "effort": effort} if isinstance(existing, dict) else {"effort": effort}
+            # Preserve an explicitly supplied native effort and merge other
+            # reasoning options around the dedicated flag's default.
+            {"effort": effort, **existing} if isinstance(existing, dict) else {"effort": effort}
         )
     chat_only = {
         "model",

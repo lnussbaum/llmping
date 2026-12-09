@@ -44,6 +44,7 @@ from pydantic import (
     model_validator,
 )
 
+from llmping.headers import set_header
 from llmping.scenario import DEFAULT_SCENARIO
 
 
@@ -137,7 +138,7 @@ def parse_headers(values: list[str] | None) -> dict[str, str]:
         if not sep:
             raise ConfigError(f"--header must be 'Name: value', got {raw!r}")
         key = name.strip()
-        out[key] = _header_value(key, value.strip())
+        set_header(out, key, _header_value(key, value.strip()))
     return out
 
 
@@ -174,7 +175,7 @@ class ProviderEntry(BaseModel):
             raise ConfigError("headers must be a mapping of header name to value")
         out: dict[str, str] = {}
         for name, val in value.items():
-            out[name] = _header_value(name, val)
+            set_header(out, name, _header_value(name, val))
         return out
 
     @model_validator(mode="before")

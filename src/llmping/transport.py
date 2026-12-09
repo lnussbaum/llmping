@@ -13,6 +13,7 @@ from typing import Any, Literal
 
 import httpx
 
+from llmping.headers import merge_headers
 from llmping.models import ExchangeSink, RequestError
 from llmping.recording import redact_headers
 
@@ -65,7 +66,7 @@ class HttpTransport:
             return
         auth_header = "x-api-key" if self.api == "anthropic" else "authorization"
         request_headers: dict[str, str] = {auth_header: "***"} if self.token else {}
-        request_headers.update(self.headers)
+        request_headers = merge_headers(request_headers, self.headers)
         request: dict[str, Any] = {
             "method": method,
             "url": self.base_url + path,
@@ -97,8 +98,8 @@ class HttpTransport:
             elif self.token:
                 headers["Authorization"] = f"Bearer {self.token}"
             # Custom headers come last so an explicit provider header wins
-            # over the built-in auth/protocol defaults.
-            headers.update(self.headers)
+            # case-insensitively over built-in auth/protocol defaults.
+            headers = merge_headers(headers, self.headers)
             self._client = httpx.AsyncClient(
                 base_url=self.base_url,
                 headers=headers,
