@@ -338,6 +338,11 @@ def test_target_reasoning_effort_empty_rejected():
         Target(model="m", reasoning_effort="   ")
 
 
+def test_target_n_greater_than_one_rejected():
+    with pytest.raises(ConfigError, match="single-answer"):
+        Target(model="m", extra_body={"n": 2})
+
+
 def test_target_scenario_empty_rejected():
     with pytest.raises(ConfigError, match="scenario"):
         Target(model="m", scenario="")

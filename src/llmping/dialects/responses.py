@@ -99,11 +99,13 @@ def _responses_request(payload: dict[str, Any]) -> dict[str, Any]:
     if choice is not None:
         if choice in ("auto", "none", "required"):
             request["tool_choice"] = choice
-        elif isinstance(choice, dict) and choice.get("type") == "function":
+        elif isinstance(choice, dict) and choice.get("type") == "function" and "function" in choice:
             request["tool_choice"] = {
                 "type": "function",
                 "name": (choice.get("function") or {}).get("name") or "",
             }
+        elif isinstance(choice, dict):
+            request["tool_choice"] = choice
     for key in ("temperature", "top_p", "reasoning", "text", "metadata", "parallel_tool_calls"):
         if payload.get(key) is not None:
             request[key] = payload[key]
@@ -131,6 +133,7 @@ def _responses_request(payload: dict[str, Any]) -> dict[str, Any]:
         "stop",
         "response_format",
         "stream_options",
+        "n",
     }
     for key, value in payload.items():
         if key not in chat_only and key not in request and value is not None:

@@ -1041,3 +1041,10 @@ def test_nonce_flag_on_live_line(tmp_path, mock_server):
     out = result.output
     assert out.count("[nonce") == 0  # the nonce is outbound, not printed
     assert "cached=" in out  # cached= appears on both rounds
+
+
+def test_extra_body_n_greater_than_one_exit2(tmp_path, mock_server):
+    pv = _write_providers(tmp_path, mock_server.base_url)
+    result = runner.invoke(app, [*_ping_args(pv, model="m"), "--extra-body", '{"n": 2}'])
+    assert result.exit_code == 2
+    assert "single-answer" in (result.output + result.stderr)

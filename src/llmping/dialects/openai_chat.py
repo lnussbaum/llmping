@@ -83,6 +83,9 @@ async def chat_stream(payload: dict, transport: HttpTransport) -> ChatResult:
     saw_done = False
     saw_finish = False
     malformed = False
+    choice_index: int | None = None
+    choice_started = False
+    multiple_choices = False
     async with transport._stream_events("/chat/completions", payload, frames) as (events, trace):
         async for frame in events:
             now = time.perf_counter()
@@ -105,8 +108,26 @@ async def chat_stream(payload: dict, transport: HttpTransport) -> ChatResult:
             if usage:
                 result.usage = usage
                 result.usage_source = "server"
-            for choice in chunk.get("choices") or []:
-                delta = choice.get("delta") or {}
+            choices = chunk.get("choices")
+            if choices is not None and not isinstance(choices, list):
+                raise ValueError("choices must be a list")
+            if choices and len(choices) > 1:
+                # Each entry in one chunk is a distinct answer, even when
+                # indexes are omitted or duplicated.
+                multiple_choices = True
+                continue
+            for choice in choices or []:
+                index = choice.get("index", 0)
+                if not choice_started:
+                    choice_index = index
+                    choice_started = True
+                elif index != choice_index:
+                    multiple_choices = True
+                    continue  # never merge independent answers
+                delta = choice.get("delta")
+                if delta is not None and not isinstance(delta, dict):
+                    raise ValueError("choice delta must be an object")
+                delta = delta or {}
                 if choice.get("finish_reason"):
                     result.finish_reason = choice["finish_reason"]
                     saw_finish = True
@@ -123,23 +144,40 @@ async def chat_stream(payload: dict, transport: HttpTransport) -> ChatResult:
                     result.reasoning_content += rc
                     if first_token_t is None:
                         first_token_t = now
-                for tc in delta.get("tool_calls") or []:
+                tool_calls = delta.get("tool_calls")
+                if tool_calls is not None and not isinstance(tool_calls, list):
+                    raise ValueError("tool_calls must be a list")
+                for tc in tool_calls or []:
                     idx = tc.get("index", 0)
+                    if not isinstance(idx, int) or isinstance(idx, bool):
+                        raise ValueError("tool call index must be an integer")
                     acc = tool_acc.setdefault(idx, {"id": None, "name": "", "args": []})
+                    if tc.get("id") is not None and not isinstance(tc["id"], str):
+                        raise ValueError("tool call id must be a string")
                     if tc.get("id"):
                         acc["id"] = tc["id"]
-                    fn = tc.get("function") or {}
+                    fn = tc.get("function")
+                    if fn is not None and not isinstance(fn, dict):
+                        raise ValueError("tool call function must be an object")
+                    fn = fn or {}
+                    if fn.get("name") is not None and not isinstance(fn["name"], str):
+                        raise ValueError("tool call name must be a string")
                     if fn.get("name"):
                         acc["name"] = fn["name"]
-                    if fn.get("arguments"):
-                        acc["args"].append(fn["arguments"])
-                    has_tool_payload = bool(tc.get("id") or fn.get("name") or fn.get("arguments"))
+                    arguments = fn.get("arguments")
+                    if arguments is not None and not isinstance(arguments, str):
+                        raise ValueError("tool call arguments must be a string")
+                    if arguments:
+                        acc["args"].append(arguments)
+                    has_tool_payload = bool(tc.get("id") or fn.get("name") or arguments)
                     if has_tool_payload and first_token_t is None:
                         first_token_t = now
 
     # Transport finalizes the exchange before protocol errors are raised.
     if malformed:
         raise RequestError("malformed SSE data frame")
+    if multiple_choices:
+        raise RequestError("multiple choices in stream (n>1 unsupported)")
     if not saw_done and not saw_finish:
         raise RequestError("stream ended without [DONE] or finish_reason")
 

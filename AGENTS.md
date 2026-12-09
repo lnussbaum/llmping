@@ -45,7 +45,9 @@ entirely on the command line.
   The CLI builds a slim `Target(model, scenario, extra_body,
   reasoning_effort, padding, nonce)` — no name, no provider field
   (`src/llmping/config.py`, plus a wrap validator so any pydantic failure
-  surfaces as `ConfigError` → exit 2).
+  surfaces as `ConfigError` → exit 2). `--extra-body` may override native
+  dialect fields (including native `tools`/`tool_choice`, which pass through
+  unchanged), but `n` must be 1 because llmping is a single-answer probe.
 - One run = one provider + **one model**: `--provider NAME` (optional —
   resolution order `--provider` > `$LLMPING_PROVIDER` (typer `envvar`) >
   the provider named `default` in providers.yaml) picks the endpoint/auth;

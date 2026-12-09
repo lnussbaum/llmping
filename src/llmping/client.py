@@ -144,6 +144,10 @@ class LLMClient:
         extra_body: dict | None = None,
         stream_options: dict | None = None,
     ) -> ChatResult:
+        if extra_body and "n" in extra_body:
+            n = extra_body["n"]
+            if isinstance(n, bool) or not isinstance(n, int) or n != 1:
+                raise RequestError("n must be 1 for llmping's single-answer probe")
         payload: dict[str, Any] = {"model": model, "messages": messages, "stream": stream}
         if max_tokens is not None:
             payload["max_tokens"] = max_tokens

@@ -298,6 +298,8 @@ class Target(BaseModel):
     def _extra(cls, v: Any) -> dict[str, Any]:
         if not isinstance(v, dict):
             raise ConfigError("extra_body must be a JSON object")
+        if "n" in v and (isinstance(v["n"], bool) or not isinstance(v["n"], int) or v["n"] != 1):
+            raise ConfigError("extra_body.n must be 1 for llmping's single-answer probe")
         return v
 
     @field_validator("reasoning_effort")

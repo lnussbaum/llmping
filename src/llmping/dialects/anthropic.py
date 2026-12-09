@@ -146,6 +146,7 @@ def _anthropic_request(payload: dict[str, Any]) -> dict[str, Any]:
         "stop",
         "response_format",
         "stream_options",
+        "n",
     }
     for key, value in payload.items():
         if key not in openai_only and key not in request and value is not None:
