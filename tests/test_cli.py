@@ -88,6 +88,24 @@ def test_ping_anthropic_agentic(tmp_path, mock_server):
     assert "scenario: agentic" in result.output
 
 
+def test_ping_content_chunk_agentic(tmp_path, mock_server_content_chunks):
+    # The zai-glm-5-4 report, through the CLI: Mistral's typed-chunk answers
+    # lost every round with "can only concatenate str (not "list") to str".
+    pv = _write_providers(tmp_path, mock_server_content_chunks.base_url)
+    result = runner.invoke(
+        app,
+        _ping_args(
+            pv,
+            model="zai-glm-5-4",
+            extra=["--scenario", "agentic", "--count", "1", "--format", "json"],
+        ),
+    )
+    assert result.exit_code == 0, result.output
+    report = json.loads(result.output)
+    assert report["stats"]["loss_pct"] == 0.0
+    assert report["stats"]["turns"] == 5  # the whole pipeline ran
+
+
 def test_list_models_anthropic(tmp_path, mock_server):
     pv = _write_providers(tmp_path, mock_server.base_url, api="anthropic")
     result = runner.invoke(app, ["--providers", str(pv), "--provider", "mock", "--list-models"])

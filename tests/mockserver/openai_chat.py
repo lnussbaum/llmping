@@ -9,10 +9,13 @@ from typing import Any
 
 from .behavior import (
     _TOOL_TURN_REASONING,
+    _TYPED_THINKING,
+    _chat_extra_reasoning_field,
     _chat_missing_reasoning,
     _plan_chat,
     _prompt_from,
     _reply_for,
+    _thinking_chunk,
     _tool_calls_spec,
 )
 from .common import _send_error, _split
@@ -65,6 +68,17 @@ async def _handle_openai_chat(send, srv: MockOpenAIServer, body: bytes) -> None:
             "mode must be passed back to the API.",
         )
         return
+    if _chat_extra_reasoning_field(messages, model, srv):
+        # Closed-schema validation, mirroring Mistral's API: an assistant
+        # message has no `reasoning_content` member, and an unknown member
+        # is rejected outright. llmping replays the thinking trace as a
+        # chunk in `content`, so ping runs clean against this server class.
+        await _send_error(
+            send,
+            422,
+            "Extra inputs are not permitted for model 'AssistantMessage' - 'reasoning_content'",
+        )
+        return
     call_tool, paths, tool_args = _plan_chat(messages, tools, forced_name, model, srv)
 
     system_chars = sum(len(m.get("content", "")) for m in messages if m.get("role") == "system")
@@ -83,12 +97,16 @@ async def _handle_openai_chat(send, srv: MockOpenAIServer, body: bytes) -> None:
         )
     else:
         content, reasoning = _reply_for(prompt, model, srv)
+        typed = model in srv.content_chunk_models
+        trace = _thinking_chunk(_TYPED_THINKING) if typed else None
         message: dict[str, Any] = {"role": "assistant"}
-        if reasoning:
+        if reasoning and trace is None:
             message["reasoning_content"] = reasoning
         calls = _tool_calls_spec(call_tool, paths, tool_args)
         if calls:
-            message["content"] = None
+            # a typed-chunk tool turn thinks first: the message carries the
+            # trace as its content, next to the tool calls
+            message["content"] = [trace] if trace else None
             if model in srv.reasoning_passthrough_models:
                 # present-but-empty channel on tool turns (see
                 # _TOOL_TURN_REASONING): passback is still required
@@ -101,6 +119,8 @@ async def _handle_openai_chat(send, srv: MockOpenAIServer, body: bytes) -> None:
                 }
                 for cid, cname, cargs in calls
             ]
+        elif trace:
+            message["content"] = [trace, {"type": "text", "text": content}]
         else:
             message["content"] = content
         chat_payload: dict[str, Any] = {
@@ -149,7 +169,25 @@ async def _stream_chat(
             }
         )
 
+    async def emit_delta(delta: dict[str, Any]) -> None:
+        await emit(
+            {
+                "id": "chatcmpl-mock",
+                "object": "chat.completion.chunk",
+                "model": model,
+                "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
+            }
+        )
+
     await asyncio.sleep(srv.first_chunk_ms / 1000.0)
+
+    typed = model in srv.content_chunk_models
+    if typed:
+        # Thinking phase: every delta carries a list-valued `content` with
+        # one thinking chunk — there is no reasoning_content field.
+        for piece in _split(_TYPED_THINKING, 12):
+            await emit_delta({"content": [_thinking_chunk(piece)]})
+            await asyncio.sleep(srv.chunk_ms / 1000.0)
 
     if call_tool:
         # read_file replays the planned unread files (parallel unless the
@@ -215,6 +253,14 @@ async def _stream_chat(
             delta: dict[str, Any] = {"role": "assistant", "content": piece}
             if i == 0 and reasoning:
                 delta["reasoning_content"] = reasoning
+            if typed and i == 0:
+                # Transition: a closing thinking chunk and the first text
+                # chunk arrive in ONE list, then the answer continues as a
+                # plain string.
+                delta["content"] = [
+                    {"type": "thinking", "thinking": [], "closed": True},
+                    {"type": "text", "text": piece},
+                ]
             await emit(
                 {
                     "id": "chatcmpl-mock",

@@ -669,6 +669,254 @@ async def test_reasoning_passthrough_required_on_thinking_mode_server(
         assert "reasoning_content" in str(exc_info.value)
 
 
+# --- typed content chunks (Mistral) ---------------------------------------------
+#
+# Mistral's reasoning models and the GLM models it hosts answer with typed
+# chunks inside a list-valued `content`: `thinking` chunks carry the trace,
+# `text` chunks the answer, and `reference` chunks mark citations. There is
+# no `reasoning_content` field on either side of the exchange.
+
+
+def _sse(*objects: object) -> bytes:
+    """SSE frames for parsed objects (a str is sent verbatim, e.g. [DONE])."""
+    return b"".join(
+        f"data: {o if isinstance(o, str) else json.dumps(o)}\n\n".encode() for o in objects
+    )
+
+
+def _chat_chunk(delta: dict, finish: str | None = None) -> dict:
+    return {"choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+
+
+def _thinking(text: str) -> dict:
+    return {"type": "thinking", "thinking": [{"type": "text", "text": text}], "closed": True}
+
+
+async def test_openai_stream_typed_content_chunks():
+    # Mistral's documented stream shape: the thinking phase sends lists of
+    # thinking chunks, the transition sends ONE list holding a closing
+    # thinking chunk and the first text chunk, then the answer continues as
+    # a plain string. Concatenating that list onto the accumulated text lost
+    # the round with "can only concatenate str (not "list") to str".
+    chunks = _sse(
+        _chat_chunk({"content": [_thinking("Let me ")], "role": "assistant"}),
+        _chat_chunk({"content": [_thinking("check."), {"type": "text", "text": "po"}]}),
+        _chat_chunk({"content": "ng"}, "stop"),
+        "[DONE]",
+    )
+    async with _stream_client(chunks) as c:
+        res = await c.chat("m", [{"role": "user", "content": "hi"}], stream=True)
+    assert res.content == "pong"
+    assert res.reasoning_content == "Let me check."
+    # chunks are not the deepseek-style channel: no field to pass back
+    assert res.reasoning_channel is False
+    # the trace is replayed as the server returns it unstreamed: one
+    # thinking chunk holding all of it
+    assert res.thinking_chunks == [_thinking("Let me check.")]
+    assert res.ttft_ms is not None
+
+
+async def test_openai_plain_typed_content_chunks():
+    # `--extra-body '{"stream": false}'` takes the plain path, where the
+    # whole message arrives as one chunk list.
+    body = json.dumps(
+        {
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": [_thinking("Let me check."), {"type": "text", "text": "pong"}],
+                    },
+                    "finish_reason": "stop",
+                }
+            ]
+        }
+    ).encode()
+    async with _stream_client(body) as c:
+        res = await c.chat("m", [{"role": "user", "content": "hi"}])
+    assert res.content == "pong"
+    assert res.reasoning_content == "Let me check."
+    assert res.reasoning_channel is False
+    assert res.thinking_chunks == [_thinking("Let me check.")]
+
+
+@pytest.mark.parametrize(
+    ("message", "reason"),
+    [
+        ({"content": {"type": "text", "text": "pong"}}, "message content must be a string"),
+        (
+            {"content": "pong", "reasoning_content": [{"type": "text", "text": "x"}]},
+            "message reasoning must be a string",
+        ),
+    ],
+)
+async def test_openai_plain_unreadable_content_is_request_error(message, reason):
+    # The plain path names what it cannot read, like the streaming one.
+    body = json.dumps({"choices": [{"index": 0, "message": message, "finish_reason": "stop"}]})
+    async with _stream_client(body.encode()) as c:
+        with pytest.raises(RequestError, match="invalid chat response") as exc_info:
+            await c.chat("m", [{"role": "user", "content": "hi"}])
+    assert reason in str(exc_info.value)
+
+
+async def test_openai_typed_chunk_ttft_counts_thinking_text_only():
+    # A closing thinking chunk and an empty string carry no text and are no
+    # tokens; the thinking text is. Three 100 ms chunks: counting from the
+    # last one puts ttft at >= 250 ms.
+    frames = [
+        _sse(_chat_chunk({"content": [{"type": "thinking", "thinking": [], "closed": True}]})),
+        _sse(_chat_chunk({"content": ""})),
+        _sse(_chat_chunk({"content": [_thinking("hmm")]}, "stop")),
+    ]
+    async with _stream_client(*frames, delay=0.1) as c:
+        res = await c.chat("m", [{"role": "user", "content": "hi"}], stream=True)
+    assert res.content == ""
+    assert res.reasoning_content == "hmm"
+    assert res.ttft_ms is not None and res.ttft_ms >= 250
+
+
+async def test_openai_closing_thinking_chunk_alone_is_not_a_reply():
+    # The closing marker without any trace: no reasoning, nothing to replay,
+    # and no first token.
+    chunk = _sse(
+        _chat_chunk({"content": [{"type": "thinking", "closed": True}]}, "stop"),
+    )
+    async with _stream_client(chunk) as c:
+        res = await c.chat("m", [{"role": "user", "content": "hi"}], stream=True)
+    assert res.reasoning_content == ""
+    assert res.thinking_chunks is None
+    assert res.ttft_ms is None
+
+
+async def test_openai_typed_chunks_skip_citation_markers():
+    # Citations interleave `reference` markers with the text; they carry no
+    # text and must not break the answer apart.
+    chunk = _sse(
+        _chat_chunk(
+            {
+                "content": [
+                    {"type": "text", "text": "po"},
+                    {"type": "reference", "reference_ids": [0]},
+                    {"type": "text", "text": "ng"},
+                ]
+            },
+            "stop",
+        ),
+    )
+    async with _stream_client(chunk) as c:
+        res = await c.chat("m", [{"role": "user", "content": "hi"}], stream=True)
+    assert res.content == "pong"
+    assert res.thinking_chunks is None
+
+
+async def test_openai_typed_chunks_accept_bare_string_thinking():
+    chunk = _sse(
+        _chat_chunk({"content": [{"type": "thinking", "thinking": "hmm"}]}),
+        _chat_chunk({"content": "pong"}, "stop"),
+    )
+    async with _stream_client(chunk) as c:
+        res = await c.chat("m", [{"role": "user", "content": "hi"}], stream=True)
+    assert res.reasoning_content == "hmm"
+    assert res.thinking_chunks == [_thinking("hmm")]
+
+
+async def test_openai_signed_thinking_chunks_are_replayed_verbatim():
+    # A signature covers the chunk it arrived with: signed reasoning is
+    # handed back exactly as it came, not rebuilt into one merged chunk.
+    signed = [
+        {"type": "thinking", "thinking": [{"type": "text", "text": "Let me "}], "signature": "s1"},
+        {"type": "thinking", "thinking": [{"type": "text", "text": "check."}], "signature": "s2"},
+    ]
+    chunk = _sse(_chat_chunk({"content": signed}), _chat_chunk({"content": "pong"}, "stop"))
+    async with _stream_client(chunk) as c:
+        res = await c.chat("m", [{"role": "user", "content": "hi"}], stream=True)
+    assert res.reasoning_content == "Let me check."
+    assert res.thinking_chunks == signed
+
+
+@pytest.mark.parametrize(
+    ("content", "message"),
+    [
+        ([{"type": "hologram"}], "unsupported content chunk type: 'hologram'"),
+        (["text"], "content chunk must be an object"),
+        ([{"type": "text", "text": 5}], "content chunk text must be a string"),
+        ([{"type": "thinking", "thinking": {}}], "thinking chunk must hold a list of chunks"),
+        ({"type": "text", "text": "pong"}, "choice content must be a string or a list of chunks"),
+    ],
+)
+async def test_openai_unreadable_content_chunk_is_recorded_error(content, message):
+    # A chunk llmping cannot read is a protocol failure with a nameable
+    # reason, not a TypeError from string concatenation.
+    dumps: list[dict] = []
+    chunk = _sse(_chat_chunk({"content": content}, "stop"))
+    async with _stream_client(chunk) as c:
+        c._dump = dumps.append
+        with pytest.raises(RequestError, match="invalid stream event") as exc_info:
+            await c.chat("m", [{"role": "user", "content": "hi"}], stream=True)
+    assert str(exc_info.value) == f"invalid stream event: {message}"
+    assert len(dumps) == 1
+
+
+async def test_openai_stream_non_string_reasoning_is_recorded_error():
+    dumps: list[dict] = []
+    chunk = _sse(_chat_chunk({"reasoning_content": [{"type": "text", "text": "x"}]}, "stop"))
+    async with _stream_client(chunk) as c:
+        c._dump = dumps.append
+        with pytest.raises(RequestError, match="choice reasoning must be a string"):
+            await c.chat("m", [{"role": "user", "content": "hi"}], stream=True)
+    assert len(dumps) == 1
+
+
+async def test_content_chunk_server_rejects_reasoning_field(mock_server_content_chunks):
+    # Mock fidelity for Mistral's closed request schema: an assistant message
+    # has no `reasoning_content` member, and sending one is a 422. The
+    # deepseek-style passback would lose every tool round on this server
+    # class; the trace goes back as a thinking chunk in `content` instead.
+    tools = [READ_FILE_TOOL.schema()]
+    user = {"role": "user", "content": "Read both files for me."}
+    async with LLMClient(mock_server_content_chunks.base_url) as c:
+        res = await c.chat("zai-glm-5-4", [user], stream=True, tools=tools, tool_choice="auto")
+        assert res.tool_calls
+        assert res.reasoning_content  # the trace arrived as thinking chunks
+        assert res.reasoning_channel is False  # ...not as the field
+        assert res.thinking_chunks
+        assistant = {
+            "role": "assistant",
+            "content": res.thinking_chunks,
+            "tool_calls": [
+                {
+                    "id": call.id,
+                    "type": "function",
+                    "function": {"name": call.name, "arguments": call.arguments},
+                }
+                for call in res.tool_calls
+            ],
+        }
+        # the mock replays each file from its tool result's `path`
+        results = [
+            {"role": "tool", "tool_call_id": call.id, "content": call.arguments}
+            for call in res.tool_calls
+        ]
+        with pytest.raises(RequestError) as exc_info:
+            await c.chat(
+                "zai-glm-5-4",
+                [user, {**assistant, "content": None, "reasoning_content": res.reasoning_content}]
+                + results,
+                stream=True,
+                tools=tools,
+                tool_choice="auto",
+            )
+        assert exc_info.value.status == 422
+        assert "reasoning_content" in str(exc_info.value)
+        # ...while the replayed thinking chunk is accepted
+        replayed = await c.chat(
+            "zai-glm-5-4", [user, assistant] + results, stream=True, tools=tools, tool_choice="auto"
+        )
+        assert replayed.content  # every file is read: the mock answers
+        assert replayed.reasoning_content  # and it thought again
+
+
 async def test_anthropic_chat_stream(mock_server):
     async with LLMClient(mock_server.base_url, "tok", api="anthropic") as c:
         res = await c.chat(

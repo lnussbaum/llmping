@@ -185,6 +185,16 @@ entirely on the command line.
   Ping's `tokens=N` comes from the server usage block; a server that sends
   no usage block reports no token count (the live line omits `tokens=` — a
   chunk count is not a token count).
+- Chat-completions `content` is a string **or a list of typed chunks**
+  (Mistral), on the plain and the streaming path alike: `text` chunks are
+  the answer, `thinking` chunks the reasoning trace (a nested list of text
+  chunks; a closing chunk may carry none), `reference`/`tool_reference`
+  chunks are citation markers with no text. A stream alternates shapes
+  within one reply — thinking lists, then one list holding a closing
+  thinking chunk and the first text chunk, then plain strings. Any other
+  chunk type is a protocol loss that names the type. Concatenating the
+  list onto a string was the `can only concatenate str (not "list") to
+  str` loss.
 - Mock server timing is ground truth: `LLMPING_MOCK_FIRST_CHUNK_MS` /
   `LLMPING_MOCK_CHUNK_MS`. Model-behaviour presets (comma-separated model
   names via `LLMPING_MOCK_*`): `FAIL` → 503s, `THINK_ONLY` → reasoning with
@@ -196,11 +206,16 @@ entirely on the command line.
   `REASONING_PASSTHROUGH` → the other half of that server: streams the
   reasoning channel EMPTY on tool turns (the model didn't think) and 400s
   a continuation whose assistant tool_calls message drops the field —
-  presence, not content, is the contract.
+  presence, not content, is the contract. `CONTENT_CHUNKS` → Mistral's
+  typed-chunk reasoning (its reasoning models and the GLM models it hosts,
+  e.g. zai-glm-5-4): every turn answers with `thinking`/`text` chunks
+  inside a list-valued `content` — never a `reasoning_content` field — and
+  an assistant message that carries that field back is a 422 (Mistral
+  rejects request members its schema does not define).
 - Conftest exposes one fixture per preset (`mock_server`, `mock_server_failing`,
   `mock_server_think_only`, `mock_server_serial_reader`, `mock_server_empty`,
   `mock_server_wrong_answer`, `mock_server_no_named_tool_choice`,
-  `mock_server_reasoning_passthrough`) — reuse
+  `mock_server_reasoning_passthrough`, `mock_server_content_chunks`) — reuse
   them; don't hand-roll a server in a test.
   For a non-standard preset use `mock_server_factory(**preset_kwargs)`; every
   server it starts is stopped at teardown. The agentic-basic mock
@@ -286,6 +301,19 @@ entirely on the command line.
     `ChatResult.reasoning_channel`. Classic servers never expose the
     channel, so the field is simply absent and their wire shape is
     unchanged.
+  - Reasoning that arrives as **typed content chunks** is a different
+    contract. Mistral's reasoning models and the GLM models it hosts
+    (zai-glm-5-4) answer with a list-valued `content` of `thinking`/`text`
+    chunks instead of a `reasoning_content` field. The client flattens it
+    into `content`/`reasoning_content` like any other reply, leaves
+    `reasoning_channel` alone, and sets `ChatResult.thinking_chunks`. On a
+    tool continuation that trace is handed back as a `thinking` chunk in
+    the assistant `content` — never `reasoning_content`, which those
+    servers reject with a 422 — and only on the turn that produced it:
+    there is no sticky presence contract, and chunk-delivered reasoning
+    must not arm the sticky field above. Unsigned chunks are rebuilt as one
+    thinking chunk holding the whole trace (the shape the server itself
+    returns unstreamed); signed chunks (`signature`) are replayed verbatim.
   - **Parallel and multi-turn tool calls are both handled**: every call the
     model emits — batched (gemma-4-31b read `src/fib.py` + `README.md` in
     one turn) or spread over turns (qwen-3.8-27b reads one file per turn) —

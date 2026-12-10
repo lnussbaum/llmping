@@ -19,6 +19,7 @@ class MockOpenAIServer:
         wrong_answer_models: set[str] | None = None,
         no_named_tool_choice_models: set[str] | None = None,
         reasoning_passthrough_models: set[str] | None = None,
+        content_chunk_models: set[str] | None = None,
         models: list[str] | None = None,
     ):
         self.first_chunk_ms = first_chunk_ms
@@ -30,5 +31,6 @@ class MockOpenAIServer:
         self.wrong_answer_models = wrong_answer_models or set()
         self.no_named_tool_choice_models = no_named_tool_choice_models or set()
         self.reasoning_passthrough_models = reasoning_passthrough_models or set()
+        self.content_chunk_models = content_chunk_models or set()
         # Order is significant: this is exactly what GET /models advertises.
         self.models = list(models) if models is not None else list(self.DEFAULT_MODELS)

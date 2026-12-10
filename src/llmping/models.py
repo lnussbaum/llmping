@@ -46,6 +46,13 @@ class ChatResult:
     # is the thinking-mode marker: such servers require the field passed
     # back on continuations even when the turn produced no reasoning.
     reasoning_channel: bool = False
+    # The trace arrived as typed `thinking` chunks inside a list-valued
+    # `content` (Mistral's shape for its reasoning models and the GLM
+    # models it hosts), not in a `reasoning_content` field. Such servers
+    # reject that field on the way back in, so a tool continuation replays
+    # these chunks as the assistant `content` instead. None when the reply
+    # carried no chunk-delivered reasoning.
+    thinking_chunks: list[dict[str, Any]] | None = None
     tool_calls: list[ToolCall] = field(default_factory=list)
     finish_reason: str | None = None
     usage: Usage | None = None

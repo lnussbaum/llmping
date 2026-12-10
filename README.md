@@ -115,6 +115,11 @@ usage/cached tokens, `--list-models`, and all scenarios â€” including tool use â
 work on all three protocols. Anthropic thinking blocks and Responses
 reasoning items are counted in `chars=` but are not sent back on tool
 continuations, so extended thinking/reasoning with tools is not supported yet.
+On the chat-completions protocol, a server that returns its answer as typed
+content chunks (Mistral's reasoning models and the GLM models it hosts:
+`thinking` chunks for the trace, `text` chunks for the answer) is read as
+such, and the trace is handed back on tool continuations in the same shape,
+as those servers expect.
 
 `--reasoning-effort LEVEL` sets the model's reasoning effort using one
 spelling for every protocol; llmping translates it to the native field:
@@ -262,7 +267,11 @@ comma-separated model-name presets `LLMPING_MOCK_FAIL` (503),
 checks), `LLMPING_MOCK_NO_NAMED_TOOL_CHOICE` (thinking-mode validation:
 a named `tool_choice` is a 400) and `LLMPING_MOCK_REASONING_PASSTHROUGH`
 (the deepseek thinking-mode round-trip: the reasoning channel streams
-empty on tool turns, and a continuation that drops the field is a 400).
+empty on tool turns, and a continuation that drops the field is a 400),
+and `LLMPING_MOCK_CONTENT_CHUNKS` (Mistral's typed-chunk reasoning: the
+answer and the thinking trace arrive as chunks inside a list-valued
+`content`, and an assistant message that carries `reasoning_content` back
+is a 422).
 
 ## License
 

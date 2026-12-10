@@ -18,7 +18,11 @@ a plausible-sounding reply that fails the scenario's fuzzy fact checks;
 deepseek-v4.1-flash-1017 behaviour): a named `tool_choice` is a 400;
 `LLMPING_MOCK_REASONING_PASSTHROUGH` — the other half of that server's
 thinking-mode contract: the reasoning channel streams EMPTY on tool turns
-(the model didn't think), and a continuation that drops the field is a 400.
+(the model didn't think), and a continuation that drops the field is a 400;
+`LLMPING_MOCK_CONTENT_CHUNKS` — Mistral's typed-chunk reasoning (its
+reasoning models and the GLM models it hosts): every turn answers with
+`thinking`/`text` chunks inside a list-valued `content`, and an assistant
+message that carries `reasoning_content` back is a 422.
 """
 
 from __future__ import annotations
@@ -51,6 +55,7 @@ def main() -> None:
         wrong_answer_models=_names("LLMPING_MOCK_WRONG_ANSWER"),
         no_named_tool_choice_models=_names("LLMPING_MOCK_NO_NAMED_TOOL_CHOICE"),
         reasoning_passthrough_models=_names("LLMPING_MOCK_REASONING_PASSTHROUGH"),
+        content_chunk_models=_names("LLMPING_MOCK_CONTENT_CHUNKS"),
     )
     uvicorn.run(make_app(server), host=args.host, port=args.port, log_level="warning")
 

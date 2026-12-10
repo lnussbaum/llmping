@@ -21,6 +21,77 @@ def _parse_usage(raw: Any) -> Usage | None:
     )
 
 
+# Typed content-chunk types that carry no text llmping can account for:
+# Mistral's citation markers. `reference` sits between the text chunks of a
+# grounded answer; `tool_reference` may appear inside a thinking chunk.
+_TEXTLESS_CHUNKS = frozenset({"reference", "tool_reference"})
+
+
+def _chunk_text(chunk: Any) -> str:
+    """The text of one typed content chunk; citation markers carry none."""
+    if not isinstance(chunk, dict):
+        raise ValueError("content chunk must be an object")
+    kind = chunk.get("type")
+    if kind == "text":
+        text = chunk.get("text")
+        if text is not None and not isinstance(text, str):
+            raise ValueError("content chunk text must be a string")
+        return text or ""
+    if kind in _TEXTLESS_CHUNKS:
+        return ""
+    raise ValueError(f"unsupported content chunk type: {kind!r}")
+
+
+def _thinking_text(chunk: dict[str, Any]) -> str:
+    """The trace inside a thinking chunk: a list of text chunks (a few
+    servers send a bare string); a closing chunk may carry none at all."""
+    inner = chunk.get("thinking")
+    if inner is None:
+        return ""
+    if isinstance(inner, str):
+        return inner
+    if not isinstance(inner, list):
+        raise ValueError("thinking chunk must hold a list of chunks")
+    return "".join(_chunk_text(part) for part in inner)
+
+
+def _read_chunks(chunks: list[Any], thinking: list[dict[str, Any]]) -> tuple[str, str]:
+    """Flatten one list-valued `content` into (answer text, reasoning),
+    appending the raw thinking chunks to ``thinking`` (kept for replay)."""
+    text: list[str] = []
+    reasoning: list[str] = []
+    for chunk in chunks:
+        if isinstance(chunk, dict) and chunk.get("type") == "thinking":
+            thinking.append(chunk)
+            reasoning.append(_thinking_text(chunk))
+        else:
+            text.append(_chunk_text(chunk))
+    return "".join(text), "".join(reasoning)
+
+
+def _thinking_replay(thinking: list[dict[str, Any]]) -> list[dict[str, Any]] | None:
+    """The assistant ``content`` that hands a chunk-delivered trace back.
+
+    Mistral's request schema has no ``reasoning_content`` member on an
+    assistant message (an unknown member is a 422) but does accept thinking
+    chunks in ``content``, and its docs ask for the trace to be replayed on
+    later turns. Unsigned reasoning is rebuilt the way the server returns it
+    unstreamed: one thinking chunk holding the whole trace. Signed chunks
+    are replayed exactly as they arrived — a signature covers the chunk it
+    came with, which a rebuilt one could not carry.
+    """
+    if not thinking:
+        return None
+    if any(chunk.get("signature") for chunk in thinking):
+        return thinking
+    reasoning = "".join(_thinking_text(chunk) for chunk in thinking)
+    if reasoning:
+        return [
+            {"type": "thinking", "thinking": [{"type": "text", "text": reasoning}], "closed": True}
+        ]
+    return None
+
+
 async def chat_plain(payload: dict, transport: HttpTransport) -> ChatResult:
     t0 = time.perf_counter()
     resp = await transport._request("POST", "/chat/completions", payload)
@@ -61,10 +132,21 @@ async def chat_plain(payload: dict, transport: HttpTransport) -> ChatResult:
         if not isinstance(choice, dict) or not isinstance(choice.get("message"), dict):
             raise ValueError("choice and message must be objects")
         msg = choice["message"]
-        result.content = msg.get("content") or ""
-        result.reasoning_content = msg.get("reasoning_content") or msg.get("reasoning") or ""
+        content = msg.get("content")
+        if content is not None and not isinstance(content, (str, list)):
+            raise ValueError("message content must be a string or a list of chunks")
+        thinking: list[dict[str, Any]] = []
+        if isinstance(content, list):
+            text, reasoning = _read_chunks(content, thinking)
+        else:
+            text, reasoning = content or "", ""
+        result.content = text
+        result.reasoning_content = msg.get("reasoning_content") or msg.get("reasoning") or reasoning
+        if result.reasoning_content and not isinstance(result.reasoning_content, str):
+            raise ValueError("message reasoning must be a string")
         if "reasoning_content" in msg or "reasoning" in msg:
             result.reasoning_channel = True
+        result.thinking_chunks = _thinking_replay(thinking)
         result.finish_reason = choice.get("finish_reason")
         for tc in msg.get("tool_calls") or []:
             fn = tc.get("function") or {}
@@ -86,6 +168,9 @@ async def chat_stream(payload: dict, transport: HttpTransport) -> ChatResult:
     result = ChatResult(streamed=True)
     first_token_t: float | None = None
     tool_acc: dict[int, dict[str, Any]] = {}
+    # Raw thinking chunks, kept for the tool continuation's replay (see
+    # _thinking_replay).
+    thinking: list[dict[str, Any]] = []
     t0 = time.perf_counter()
     frames: list[Any] = []
     # A reply is complete only with [DONE] or a finish_reason; EOF with
@@ -142,11 +227,23 @@ async def chat_stream(payload: dict, transport: HttpTransport) -> ChatResult:
                     result.finish_reason = choice["finish_reason"]
                     saw_finish = True
                 content = delta.get("content")
-                if content:
-                    result.content += content
+                if content is not None and not isinstance(content, (str, list)):
+                    raise ValueError("choice content must be a string or a list of chunks")
+                text = ""
+                chunk_reasoning = ""
+                if isinstance(content, list):
+                    # Typed content chunks (Mistral): the answer and the
+                    # reasoning trace both travel inside the list.
+                    text, chunk_reasoning = _read_chunks(content, thinking)
+                elif content:
+                    text = content
+                if text:
+                    result.content += text
                     if first_token_t is None:
                         first_token_t = now
-                rc = delta.get("reasoning_content") or delta.get("reasoning")
+                rc = delta.get("reasoning_content") or delta.get("reasoning") or chunk_reasoning
+                if rc and not isinstance(rc, str):
+                    raise ValueError("choice reasoning must be a string")
                 if "reasoning_content" in delta or "reasoning" in delta:
                     # channel presence — even empty — marks thinking mode
                     result.reasoning_channel = True
@@ -192,6 +289,7 @@ async def chat_stream(payload: dict, transport: HttpTransport) -> ChatResult:
         raise RequestError("stream ended without [DONE] or finish_reason")
 
     assert trace.end_t is not None
+    result.thinking_chunks = _thinking_replay(thinking)
     result.ttft_ms = (first_token_t - t0) * 1000 if first_token_t is not None else None
     result.e2e_ms = (trace.end_t - t0) * 1000
     result.tool_calls = [

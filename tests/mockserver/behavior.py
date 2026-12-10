@@ -51,6 +51,29 @@ def _reasoning_for(prompt: str) -> str:
 _TOOL_TURN_REASONING = ""
 
 
+# Thinking trace of a typed-chunk server (content_chunk_models), exactly as
+# Mistral's reasoning models and the GLM models it hosts answer: on every
+# turn the trace travels in `thinking` chunks inside a list-valued
+# `content` — there is no `reasoning_content` field and no plain-string mode.
+_TYPED_THINKING = "Let me look at what was asked and check the files before answering."
+
+
+def _thinking_chunk(text: str) -> dict[str, Any]:
+    """One Mistral ThinkChunk carrying `text`."""
+    return {"type": "thinking", "thinking": [{"type": "text", "text": text}], "closed": True}
+
+
+def _chat_extra_reasoning_field(messages: list, model: str, srv: MockOpenAIServer) -> bool:
+    """Whether a typed-chunk continuation carried a member the server rejects."""
+    if model not in srv.content_chunk_models:
+        return False
+    # Mistral validates assistant messages against a closed schema: there is
+    # no `reasoning_content` member on them, and an unknown member is a 422.
+    # llmping hands the trace back as a thinking chunk in `content`, so
+    # sessions run clean.
+    return any(m.get("role") == "assistant" and "reasoning_content" in m for m in messages)
+
+
 def _reply_for(prompt: str, model: str, srv: MockOpenAIServer) -> tuple[str, str]:
     """Deterministic (content, reasoning) for a plain (non-tool) reply,
     honouring the model-behaviour presets:

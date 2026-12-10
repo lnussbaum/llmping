@@ -285,6 +285,62 @@ async def test_ping_agentic_ok_against_full_thinking_mode_server(mock_server_fac
     assert sample.chars is not None and sample.chars > 0  # the answer's content
 
 
+async def test_ping_agentic_ok_against_content_chunk_server(
+    mock_server_content_chunks, monkeypatch
+):
+    # The zai-glm-5-4 report: Mistral answers with typed chunks, which the
+    # client concatenated onto a string ("can only concatenate str (not
+    # "list") to str") — every tool round was a protocol loss. The chunks
+    # are parsed, and the trace is handed back as a thinking chunk: the
+    # field-style passback is a 422 on this server class, so only parsing
+    # the chunks would move the loss to the next turn.
+    async with LLMClient(mock_server_content_chunks.base_url) as client:
+        sent: list[list[dict]] = []
+        orig = client.chat
+
+        async def chat_wrapper(model, messages, **kw):  # type: ignore[no-untyped-def]
+            sent.append(list(messages))  # snapshot: `messages` is mutated between turns
+            return await orig(model, messages, **kw)
+
+        monkeypatch.setattr(client, "chat", chat_wrapper)
+        stats, _ = await run_ping(
+            client, _cfg(model="zai-glm-5-4", scenario="agentic"), count=1, interval=0
+        )
+    sample = stats[0].samples[0]
+    assert sample.ok, sample.error
+    assert sample.turns == 5  # read → write → compile → run → answer
+    assert sample.ttft_ms is not None  # the first thinking text is the first token
+    # every continuation hands the turn's trace back as ONE thinking chunk
+    # in the assistant content — never as a reasoning_content field
+    for request in sent[1:]:
+        assistants = [m for m in request if m.get("role") == "assistant"]
+        assert len(assistants) == len([m for m in request if m.get("role") == "tool"])
+        for assistant in assistants:
+            assert "reasoning_content" not in assistant
+            assert [chunk["type"] for chunk in assistant["content"]] == ["thinking"]
+        assert "reasoning_content" not in json.dumps(request)
+    # chars counts the trace of all five turns plus the final answer
+    first = next(m for m in sent[1] if m.get("role") == "assistant")
+    trace = first["content"][0]["thinking"][0]["text"]
+    assert sample.chars == 5 * len(trace) + len("The fixed program prints Hello, world!")
+
+
+async def test_ping_content_chunk_server_plain_path(mock_server_content_chunks):
+    # `--extra-body '{"stream": false}'`: the whole message arrives as one
+    # chunk list on the plain path, and its trace is replayed the same way.
+    async with LLMClient(mock_server_content_chunks.base_url) as client:
+        stats, _ = await run_ping(
+            client,
+            [Target(model="zai-glm-5-4", scenario="agentic-basic", extra_body={"stream": False})],
+            count=1,
+            interval=0,
+        )
+    sample = stats[0].samples[0]
+    assert sample.ok, sample.error
+    assert sample.turns == 2
+    assert sample.ttft_ms is None  # the plain path has no first-token time
+
+
 async def test_ping_agentic_multi_turn_single_file_per_turn(mock_server_serial_reader, monkeypatch):
     # qwen scenario: the model reads ONE file per tool turn (fib.py, then
     # README.md) and only answers on turn 3. The loop must carry the
@@ -575,6 +631,45 @@ async def test_ping_reasoning_required_is_sticky_per_session():
     assistants = [m for m in turn3 if m.get("role") == "assistant"]
     assert "reasoning_content" not in assistants[0]  # sent before the channel appeared
     assert assistants[1]["reasoning_content"] == ""  # sticky: present from here on
+
+
+async def test_ping_continuation_replays_thinking_chunks():
+    # Typed-chunk reasoning (Mistral's reasoning models, the GLM models it
+    # hosts) goes back as the chunks the client parsed, in the assistant
+    # `content`: these servers have no `reasoning_content` member on an
+    # assistant message and reject one with a 422. There is no presence
+    # contract here — a later turn that didn't think carries neither the
+    # chunks nor the field — and chunk-delivered reasoning never arms the
+    # sticky field for the session.
+    trace = [{"type": "thinking", "thinking": [{"type": "text", "text": "read it first"}]}]
+    answer = "src/fib.py defines fib; the magic constant is 42."
+    client = _ScriptedClient(
+        [
+            ChatResult(
+                tool_calls=[
+                    ToolCall(id="call_a", name="read_file", arguments='{"path":"src/fib.py"}')
+                ],
+                reasoning_content="read it first",
+                thinking_chunks=trace,
+                ttft_ms=1.0,
+                e2e_ms=1.0,
+                streamed=True,
+            ),
+            _tool_reply("read_file", {"path": "README.md"}),  # this turn didn't think
+            _answer_reply(answer),
+        ]
+    )
+    target = Target(model="m", scenario="agentic-basic")
+    probe = await _run_scenario(client, target, load_scenario("agentic-basic"))
+    assert probe["ok"] is True, probe["error"]
+    turn3 = client.requests[2]
+    assistants = [m for m in turn3 if m.get("role") == "assistant"]
+    assert assistants[0]["content"] == trace
+    assert "reasoning_content" not in assistants[0]
+    assert assistants[1]["content"] is None
+    assert "reasoning_content" not in assistants[1]
+    # the trace still counts toward chars
+    assert probe["chars"] == len("read it first") + len(answer)
 
 
 async def test_ping_agentic_pipeline_session(mock_server):

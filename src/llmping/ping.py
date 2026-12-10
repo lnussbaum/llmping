@@ -141,6 +141,7 @@ def _tool_continuation(
     history: History | None = None,
     reasoning_content: str = "",
     reasoning_required: bool = False,
+    thinking_chunks: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """assistant tool_calls message + one mocked `tool` result per call.
 
@@ -160,6 +161,13 @@ def _tool_continuation(
     API") — the field's PRESENCE is the contract, not its content. Classic
     servers never expose the channel, so the field stays absent and their
     wire shape is unchanged.
+
+    A turn whose reasoning arrived as typed thinking chunks
+    (`ChatResult.thinking_chunks`: Mistral's reasoning models and the GLM
+    models it hosts) hands the trace back in that shape instead, as the
+    assistant `content` — those servers have no `reasoning_content` member
+    and reject it. Only a turn that actually thought carries chunks: there
+    is no sticky presence contract here.
     """
     assistant: dict[str, Any] = {
         "role": "assistant",
@@ -173,7 +181,9 @@ def _tool_continuation(
             for c in calls
         ],
     }
-    if reasoning_content or reasoning_required:
+    if thinking_chunks:
+        assistant["content"] = thinking_chunks
+    elif reasoning_content or reasoning_required:
         assistant["reasoning_content"] = reasoning_content
     msgs: list[dict[str, Any]] = [assistant]
     for c in calls:
@@ -212,7 +222,9 @@ async def _run_scenario(client: LLMClient, entry: Target, scenario: Scenario) ->
       turn produced any — or, sticky per session, once any reply exposed a
       reasoning channel even empty (the thinking-mode marker:
       deepseek-v4.1-flash-1017 requires the field's PRESENCE whether or
-      not the turn thought).
+      not the turn thought). Reasoning that arrived as typed thinking
+      chunks (Mistral) is handed back as those chunks in the assistant
+      `content` instead — such servers reject the field.
     - The session ends on a non-empty visible `content` answer; `reasoning_
       content` alone doesn't count. `max_turns` caps the loop (else loss).
 
@@ -242,6 +254,8 @@ async def _run_scenario(client: LLMClient, entry: Target, scenario: Scenario) ->
     # Sticky per session: once any reply exposed a reasoning channel (even
     # empty — the thinking-mode marker), continuations must carry the
     # reasoning_content field from then on, whether or not the turn thought.
+    # Reasoning delivered as thinking chunks is not a channel: it is handed
+    # back as chunks, on the turns that produced it.
     reasoning_required = False
     used: set[str] = set()
     turns = 0
@@ -293,7 +307,9 @@ async def _run_scenario(client: LLMClient, entry: Target, scenario: Scenario) ->
         if r.output_tokens is not None:
             output_tokens = (output_tokens or 0) + r.output_tokens
         chars += _len_chars(r.content, r.reasoning_content)
-        if r.reasoning_channel or r.reasoning_content:
+        # Chunk-delivered reasoning is replayed as thinking chunks, never as
+        # the field, so it must not arm the sticky field either.
+        if r.thinking_chunks is None and (r.reasoning_channel or r.reasoning_content):
             reasoning_required = True
 
         if r.tool_calls:
@@ -314,6 +330,7 @@ async def _run_scenario(client: LLMClient, entry: Target, scenario: Scenario) ->
                     history=messages,
                     reasoning_content=r.reasoning_content,
                     reasoning_required=reasoning_required,
+                    thinking_chunks=r.thinking_chunks,
                 )
             )
             continue

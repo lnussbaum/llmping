@@ -128,6 +128,16 @@ def mock_server_reasoning_passthrough(mock_server_factory: ServerFactory) -> _Se
 
 
 @pytest.fixture
+def mock_server_content_chunks(mock_server_factory: ServerFactory) -> _ServerController:
+    # Mistral's reasoning models and the GLM models it hosts (the
+    # zai-glm-5-4 report): the answer and the thinking trace arrive as typed
+    # chunks inside a list-valued `content` — never a `reasoning_content`
+    # field — and an assistant message that carries that field back is a
+    # 422 (Mistral rejects request members its schema does not define).
+    return mock_server_factory(content_chunk_models={"zai-glm-5-4"})
+
+
+@pytest.fixture
 def providers_path(tmp_path, mock_server):
     p = tmp_path / "providers.yaml"
     p.write_text(
