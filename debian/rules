@@ -1,0 +1,11 @@
+#!/usr/bin/make -f
+# Standard dh-python/pybuild packaging: the dependencies come from the
+# archive (python3-*), nothing is vendored.
+
+%:
+	dh $@ --buildsystem=pybuild
+
+override_dh_auto_test:
+ifeq (,$(filter nocheck,$(DEB_BUILD_OPTIONS)))
+	PYTHONPATH=src python3 -m pytest
+endif

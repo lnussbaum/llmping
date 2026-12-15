@@ -1,0 +1,3 @@
+Tests: smoke
+Depends: @
+Test-Command: llmping --version && llmping --scenario

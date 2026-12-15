@@ -18,3 +18,12 @@ dist/
 history/
 site/
 probes.yaml
+
+# Debian build artifacts
+.pybuild/
+debian/.debhelper/
+debian/debhelper-build-stamp
+debian/files
+debian/*.substvars
+debian/*.debhelper
+debian/llmping/

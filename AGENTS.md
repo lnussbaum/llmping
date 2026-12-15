@@ -402,3 +402,25 @@ Standalone loopback target for manual CLI runs:
 
 Add a git pseudo-header when a commit is agent-authored:
 `AI-assisted: yes, <agent> + <model>`.
+
+## Debian packaging
+
+`debian/` is standard `dh-python`/`pybuild` packaging: `dh-sequence-python3`
++ `pybuild-plugin-pyproject` + `python3-hatchling` build the project, and
+every runtime dependency is an archive `python3-*` package
+(`python3-httpx`, `python3-pydantic`, `python3-yaml`, `python3-rich`,
+`python3-typer`). Nothing is vendored and there is no private venv, so the
+package is archive-eligible (Policy 4.13) and the build needs no network.
+
+- Requires Debian trixie or later (`requires-python = ">= 3.13"`);
+  `debian/control` pins `python3 (>= 3.13)`.
+- The build runs the upstream pytest suite (`override_dh_auto_test`:
+  `PYTHONPATH=src python3 -m pytest -q`, skipped under `nocheck`); its deps
+  (`python3-pytest`, `python3-pytest-asyncio`, `python3-uvicorn`) are
+  Build-Depends. Tests must stay compatible with trixie's click 8.1.8, where
+  `result.stderr` raises — use `tests/test_cli.py::cli_output()` instead of
+  reading it directly.
+- `debian/tests/control` is a one-command autopkgtest smoke check.
+- `${python3:Depends}` is computed by `dh_python3`; keep the `python3-*`
+  Build-Depends in sync with `dependencies` in `pyproject.toml` so the mapping
+  stays complete.

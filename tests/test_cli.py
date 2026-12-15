@@ -11,11 +11,28 @@ import json
 from pathlib import Path
 
 import pytest
+from click.testing import Result
 from typer.testing import CliRunner
 
 from llmping.cli import app
 
 runner = CliRunner()
+
+
+def cli_output(result: Result) -> str:
+    """Everything the CLI printed, in either Click stderr mode.
+
+    Click < 8.2 mixes stderr into ``result.output`` and raises from
+    ``result.stderr`` unless the runner was built with ``mix_stderr=False``;
+    Click >= 8.2 always captures stderr separately.  Debian trixie still ships
+    the former (typer 0.15.2 / click 8.1.8), so tests must not read
+    ``result.stderr`` directly.
+    """
+    try:
+        stderr = result.stderr
+    except ValueError:
+        stderr = ""
+    return result.output + stderr
 
 
 @pytest.fixture(autouse=True)
@@ -128,7 +145,7 @@ def test_ping_empty_exit1(tmp_path, mock_server_empty):
     result = runner.invoke(app, _ping_args(pv, model="empty-model"))
     assert result.exit_code == 1
     assert "no reply" in result.output
-    assert "empty response (0 chars)" in (result.output + result.stderr)
+    assert "empty response (0 chars)" in cli_output(result)
 
 
 def test_list_models(tmp_path, mock_server):
@@ -235,7 +252,7 @@ def test_api_invalid_exit2(tmp_path, mock_server):
     pv = _write_providers(tmp_path, mock_server.base_url)
     result = runner.invoke(app, _ping_args(pv, model="m", extra=["--api", "gemini"]))
     assert result.exit_code == 2
-    assert "unknown api" in (result.output + result.stderr)
+    assert "unknown api" in cli_output(result)
 
 
 def test_list_models_combined_with_model_exit2(tmp_path, mock_server):
@@ -246,7 +263,7 @@ def test_list_models_combined_with_model_exit2(tmp_path, mock_server):
         ["--providers", str(pv), "--provider", "mock", "--model", "x", "--list-models"],
     )
     assert result.exit_code == 2
-    assert "--list-models" in (result.output + result.stderr)
+    assert "--list-models" in cli_output(result)
 
 
 def test_list_models_warns_on_ignored_flags(tmp_path, mock_server):
@@ -274,7 +291,7 @@ def test_list_models_warns_on_ignored_flags(tmp_path, mock_server):
         ],
     )
     assert result.exit_code == 0, result.output
-    out = result.output + result.stderr
+    out = cli_output(result)
     assert "[WARN]" in out
     for flag in ("--scenario", "--count", "--reasoning-effort", "--dump-traffic", "--runs-dir"):
         assert flag in out, flag
@@ -286,7 +303,7 @@ def test_list_models_plain_does_not_warn(tmp_path, mock_server):
     pv = _write_providers(tmp_path, mock_server.base_url)
     result = runner.invoke(app, ["--providers", str(pv), "--provider", "mock", "--list-models"])
     assert result.exit_code == 0, result.output
-    assert "ignoring" not in (result.output + result.stderr)
+    assert "ignoring" not in cli_output(result)
 
 
 def test_list_models_dead_endpoint_exit1(tmp_path):
@@ -302,7 +319,7 @@ def test_list_models_dead_endpoint_exit1(tmp_path):
     )
     result = runner.invoke(app, ["--providers", str(pv), "--provider", "dead", "--list-models"])
     assert result.exit_code == 1
-    assert "error" in (result.output + result.stderr).lower()
+    assert "error" in cli_output(result).lower()
 
 
 def test_no_base_url_or_token_flags(tmp_path, mock_server):
@@ -358,7 +375,7 @@ def test_single_model_only(tmp_path, mock_server_failing):
         ],
     )
     assert result.exit_code == 2
-    assert "single --model" in (result.output + result.stderr)
+    assert "single --model" in cli_output(result)
 
 
 def test_missing_model_exit2(tmp_path, mock_server):
@@ -420,7 +437,7 @@ def test_no_default_provider_exit2(tmp_path, mock_server):
     pv = _write_providers(tmp_path, mock_server.base_url)  # provider is 'mock'
     result = runner.invoke(app, ["--providers", str(pv), "--model", "mistral"])
     assert result.exit_code == 2
-    out = result.output + result.stderr
+    out = cli_output(result)
     assert "unknown provider 'default'" in out
     assert "LLMPING_PROVIDER" in out
 
@@ -432,7 +449,7 @@ def test_unknown_provider_exit2(tmp_path, mock_server):
         ["--providers", str(pv), "--provider", "nope", "--model", "mistral"],
     )
     assert result.exit_code == 2
-    assert "unknown provider" in (result.output + result.stderr)
+    assert "unknown provider" in cli_output(result)
 
 
 def test_duplicate_model_exit2(tmp_path, mock_server):
@@ -453,7 +470,7 @@ def test_duplicate_model_exit2(tmp_path, mock_server):
         ],
     )
     assert result.exit_code == 2
-    assert "--model" in (result.output + result.stderr)
+    assert "--model" in cli_output(result)
 
 
 def test_scenario_bare_lists_names(tmp_path, mock_server):
@@ -477,7 +494,7 @@ def test_scenario_bare_after_other_flags(tmp_path, mock_server):
     )
     assert result.exit_code == 0, result.output
     assert "pingpong" in result.output
-    out = result.output + result.stderr
+    out = cli_output(result)
     assert "[WARN]" in out
     for flag in ("--providers", "--provider", "--count"):
         assert flag in out, flag
@@ -490,7 +507,7 @@ def test_scenario_bare_with_model_still_lists(tmp_path, mock_server):
     result = runner.invoke(app, [*_ping_args(pv, model="mistral"), "--scenario"])
     assert result.exit_code == 0, result.output
     assert "pingpong" in result.output
-    out = result.output + result.stderr
+    out = cli_output(result)
     assert "[WARN]" in out and "--model" in out
 
 
@@ -514,7 +531,7 @@ def test_scenario_bare_rejects_bad_format(tmp_path, mock_server):
     # Strict even on the pre-parse path: an unknown --format is exit 2.
     result = runner.invoke(app, ["--scenario", "--format", "yaml"])
     assert result.exit_code == 2
-    assert "--format" in (result.output + result.stderr)
+    assert "--format" in cli_output(result)
 
 
 def test_ping_markup_bearing_model_name(tmp_path, mock_server):
@@ -547,7 +564,7 @@ def test_unknown_scenario_exit2(tmp_path, mock_server):
         ],
     )
     assert result.exit_code == 2
-    assert "unknown scenario" in (result.output + result.stderr)
+    assert "unknown scenario" in cli_output(result)
 
 
 def test_ping_agentic_scenario_run(tmp_path, mock_server):
@@ -581,7 +598,7 @@ def test_missing_providers_exit2(tmp_path):
         ["--providers", str(tmp_path / "nope.yaml"), "--provider", "mock", "--model", "m"],
     )
     assert result.exit_code == 2
-    assert "providers" in (result.output + result.stderr).lower()
+    assert "providers" in cli_output(result).lower()
 
 
 def test_provider_is_used(tmp_path, mock_server):
@@ -792,7 +809,7 @@ def test_bad_interval_timeout_exit2(tmp_path, mock_server):
     ):
         result = runner.invoke(app, [*_ping_args(pv, model="mistral"), flag, value])
         assert result.exit_code == 2, (flag, value, result.output)
-        assert flag in (result.output + result.stderr)
+        assert flag in cli_output(result)
 
 
 def test_short_options_work(tmp_path, mock_server):
@@ -862,7 +879,7 @@ def test_bare_short_scenario_lists_names(tmp_path):
     assert "pingpong" in result.output
     # ...and warns about ignored flags in either form
     result = runner.invoke(app, ["-s", "-c", "2"])
-    out = result.output + result.stderr
+    out = cli_output(result)
     assert "[WARN]" in out and "-c" in out
 
 
@@ -927,7 +944,7 @@ def test_header_flag_bad_syntax_exit2(tmp_path, mock_server):
     pv = _write_providers(tmp_path, mock_server.base_url)
     result = runner.invoke(app, [*_ping_args(pv, model="mistral"), "-H", "no-colon"])
     assert result.exit_code == 2
-    assert "Name: value" in (result.output + result.stderr)
+    assert "Name: value" in cli_output(result)
 
 
 def test_reasoning_effort_flag_reaches_client(tmp_path, mock_server, monkeypatch):
@@ -953,7 +970,7 @@ def test_reasoning_effort_empty_exit2(tmp_path, mock_server):
     pv = _write_providers(tmp_path, mock_server.base_url)
     result = runner.invoke(app, [*_ping_args(pv, model="m"), "--reasoning-effort", "  "])
     assert result.exit_code == 2
-    assert "reasoning_effort" in (result.output + result.stderr)
+    assert "reasoning_effort" in cli_output(result)
 
 
 def test_list_models_short_flag(tmp_path, mock_server):
@@ -969,8 +986,8 @@ def test_bad_format_exit2(tmp_path, mock_server):
     pv = _write_providers(tmp_path, mock_server.base_url)
     result = runner.invoke(app, [*_ping_args(pv, model="mistral"), "--format", "yaml"])
     assert result.exit_code == 2
-    assert "--format" in (result.output + result.stderr)
-    assert "yaml" in (result.output + result.stderr)
+    assert "--format" in cli_output(result)
+    assert "yaml" in cli_output(result)
 
 
 def test_ping_closes_http_client(tmp_path, mock_server, monkeypatch):
@@ -1065,4 +1082,4 @@ def test_extra_body_n_greater_than_one_exit2(tmp_path, mock_server):
     pv = _write_providers(tmp_path, mock_server.base_url)
     result = runner.invoke(app, [*_ping_args(pv, model="m"), "--extra-body", '{"n": 2}'])
     assert result.exit_code == 2
-    assert "single-answer" in (result.output + result.stderr)
+    assert "single-answer" in cli_output(result)

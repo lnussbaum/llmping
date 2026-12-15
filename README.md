@@ -79,6 +79,16 @@ pip install -e ".[dev]"
 Requires Python ≥ 3.13. System `pip` is blocked on PEP 668-managed boxes —
 use pipx or a venv (or `uv` if you have it).
 
+As a Debian package (dependencies from the archive; Debian trixie or later,
+Python ≥ 3.13):
+
+```bash
+dpkg-buildpackage -b -us -uc   # → ../llmping_<version>_all.deb
+```
+
+The packaging uses `dh-python`/`pybuild`; nothing is vendored and every
+runtime dependency is a `python3-*` package.
+
 ## Configure
 
 One file: **`providers.yaml`** — named endpoints + auth (gitignored;
