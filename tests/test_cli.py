@@ -15,6 +15,7 @@ from click.testing import Result
 from typer.testing import CliRunner
 
 from llmping.cli import app
+from tests.mockserver import MockOpenAIServer
 
 runner = CliRunner()
 
@@ -304,6 +305,210 @@ def test_list_models_plain_does_not_warn(tmp_path, mock_server):
     result = runner.invoke(app, ["--providers", str(pv), "--provider", "mock", "--list-models"])
     assert result.exit_code == 0, result.output
     assert "ignoring" not in cli_output(result)
+
+
+def _info_args(pv: Path, *extra: str) -> list[str]:
+    return ["--providers", str(pv), "--provider", "mock", "--list-models-info", *extra]
+
+
+def test_list_models_info(tmp_path, mock_server):
+    # --list-models-info lists the models with all the metadata the server
+    # provides for them: each /models entry as sent, its /model/info records
+    # attached under `info`. That metadata is the server's to define, so
+    # there is no table to make of it — the listing is the JSON.
+    pv = _write_providers(tmp_path, mock_server.base_url)
+    result = runner.invoke(app, _info_args(pv))
+    assert result.exit_code == 0, result.output
+    assert "models on mock" in result.output
+    assert "/model/info records" in result.output
+    assert '"owned_by": "mock"' in result.output  # the /models entry, as sent
+    assert '"model_name": "gpt-oss-120b"' in result.output  # …its /model/info record
+    assert '"mode": "chat"' in result.output
+
+
+def test_list_models_info_json(tmp_path, mock_server):
+    pv = _write_providers(tmp_path, mock_server.base_url)
+    result = runner.invoke(app, _info_args(pv, "--format", "json"))
+    assert result.exit_code == 0, result.output
+    records = MockOpenAIServer().model_info  # what the mock serves on /model/info
+    assert json.loads(result.stdout) == {
+        "provider": "mock",
+        "api": "openai",
+        "base_url": mock_server.base_url,
+        "models": [
+            {
+                "id": "gpt-oss-120b",
+                "object": "model",
+                "created": 0,
+                "owned_by": "mock",
+                "info": [records[0]],
+            },
+            {
+                "id": "mistral-small-4-119b",
+                "object": "model",
+                "created": 0,
+                "owned_by": "mock",
+                "info": [records[1]],
+            },
+        ],
+    }
+
+
+def test_list_models_info_join(tmp_path, mock_server_factory):
+    # The join drops nothing. A model's records are every /model/info entry
+    # naming it — by model_name, model_info.key or litellm_params.model,
+    # however many (one name can front several deployments) — and an entry
+    # naming no listed model is appended on its own.
+    a_one = {"model_name": "a", "litellm_params": {"model": "upstream/a", "api_base": "http://one"}}
+    a_two = {"model_name": "a", "litellm_params": {"model": "upstream/a", "api_base": "http://two"}}
+    by_key = {"model_name": "alias-b", "model_info": {"key": "b"}}
+    by_params = {"model_name": "alias-c", "litellm_params": {"model": "c"}}
+    both = {"model_name": "b", "litellm_params": {"model": "c"}}  # names two listed models
+    ghost = {"model_name": "ghost", "model_info": {"mode": "embedding"}}  # names none
+    nameless = {"model_info": {"mode": "audio"}}  # has no name at all
+    srv = mock_server_factory(
+        models=["a", "b", "c", "d"],
+        model_info=[a_one, ghost, by_key, by_params, nameless, a_two, both],
+    )
+    pv = _write_providers(tmp_path, srv.base_url)
+    result = runner.invoke(app, _info_args(pv, "--format", "json"))
+    assert result.exit_code == 0, result.output
+    listed = {"object": "model", "created": 0, "owned_by": "mock"}
+    assert json.loads(result.stdout)["models"] == [
+        {"id": "a", **listed, "info": [a_one, a_two]},
+        {"id": "b", **listed, "info": [by_key, both]},
+        {"id": "c", **listed, "info": [by_params, both]},
+        {"id": "d", **listed, "info": []},
+        {"info": [ghost]},  # appended, in server order
+        {"info": [nameless]},
+    ]
+
+
+def test_list_models_info_hide_null(tmp_path, mock_server_factory):
+    # Servers send many fields as null (a capability a model lacks, a price
+    # they don't publish). --hide-null leaves out every null-valued field, at
+    # any depth, in either format. A null inside an array is a position, not
+    # a field: it stays, as do empty containers and the other falsey values.
+    records = [
+        {
+            "model_name": "a",
+            "litellm_params": {"model": "upstream/a", "api_key": None},
+            "model_info": {
+                "mode": "chat",
+                "supports_vision": None,
+                "pricing": {"input": None, "output": 0.0},
+                "tiers": [{"limit": None, "name": "free"}, {"limit": 5, "name": None}],
+                "aliases": ["a", None, "upstream/a"],
+                "labels": {},
+            },
+        }
+    ]
+    srv = mock_server_factory(models=["a"], model_info=records)
+    pv = _write_providers(tmp_path, srv.base_url)
+    hidden = [
+        {
+            "id": "a",
+            "object": "model",
+            "created": 0,
+            "owned_by": "mock",
+            "info": [
+                {
+                    "model_name": "a",
+                    "litellm_params": {"model": "upstream/a"},
+                    "model_info": {
+                        "mode": "chat",
+                        "pricing": {"output": 0.0},
+                        "tiers": [{"name": "free"}, {"limit": 5}],
+                        "aliases": ["a", None, "upstream/a"],
+                        "labels": {},
+                    },
+                }
+            ],
+        }
+    ]
+    result = runner.invoke(app, _info_args(pv, "--format", "json", "--hide-null"))
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["models"] == hidden
+    # Table mode is that JSON under a header line: same filtering.
+    result = runner.invoke(app, _info_args(pv, "--hide-null"))
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output[result.output.index("\n[") + 1 :]) == hidden
+    # Without the flag, the output is the server's — nulls included.
+    result = runner.invoke(app, _info_args(pv, "--format", "json"))
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["models"][0]["info"] == records
+
+
+def test_hide_null_needs_list_models_info(tmp_path, mock_server):
+    # Outside --list-models-info the option has nothing to act on. That is
+    # said, rather than left to look like it worked: the run or listing
+    # itself goes on.
+    pv = _write_providers(tmp_path, mock_server.base_url)
+    result = runner.invoke(app, _ping_args(pv, model="mistral", extra=["--hide-null"]))
+    assert result.exit_code == 0, result.output
+    assert "reply from mistral" in result.output
+    assert "--hide-null only shapes --list-models-info output" in cli_output(result)
+    result = runner.invoke(
+        app, ["--providers", str(pv), "--provider", "mock", "--list-models", "--hide-null"]
+    )
+    assert result.exit_code == 0, result.output
+    assert "gpt-oss-120b" in result.output
+    assert "--hide-null only shapes --list-models-info output" in cli_output(result)
+    # The bare --scenario listing warns the same way.
+    result = runner.invoke(app, ["--scenario", "--hide-null"])
+    assert result.exit_code == 0
+    assert "--hide-null" in cli_output(result)
+
+
+def test_list_models_info_no_endpoint_exit1(tmp_path, mock_server_no_model_info):
+    # A server without /model/info (any plain OpenAI-compatible one) can't
+    # answer the query: the 404 is reported and llmping exits 1, like a
+    # failed --list-models request. --list-models itself still works there.
+    pv = _write_providers(tmp_path, mock_server_no_model_info.base_url)
+    result = runner.invoke(app, _info_args(pv))
+    assert result.exit_code == 1
+    out = cli_output(result)
+    assert "[ERROR]" in out
+    assert "HTTP 404" in out
+    result = runner.invoke(app, ["--providers", str(pv), "--provider", "mock", "--list-models"])
+    assert result.exit_code == 0, result.output
+
+
+def test_list_models_info_anthropic(tmp_path, mock_server):
+    # --list-models-info uses the provider's protocol for auth, like any
+    # other request, and reports the canonical api name.
+    pv = _write_providers(tmp_path, mock_server.base_url, api="anthropic")
+    result = runner.invoke(app, _info_args(pv, "--format", "json"))
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.stdout)
+    assert payload["api"] == "anthropic"
+    assert [m["id"] for m in payload["models"]] == ["gpt-oss-120b", "mistral-small-4-119b"]
+
+
+def test_list_models_info_usage_errors(tmp_path, mock_server):
+    pv = _write_providers(tmp_path, mock_server.base_url)
+    # It pings nothing: --model is a usage error…
+    result = runner.invoke(app, _info_args(pv, "--model", "x"))
+    assert result.exit_code == 2
+    assert "--list-models-info pings nothing" in cli_output(result)
+    # …so is asking for both listings: they answer different questions.
+    result = runner.invoke(app, _info_args(pv, "--list-models"))
+    assert result.exit_code == 2
+    assert "not both" in cli_output(result)
+    # Run-only flags are ignored, and said so — no run dir is created.
+    runs = tmp_path / "runs"
+    result = runner.invoke(
+        app,
+        _info_args(
+            pv, "--scenario", "agentic", "--count", "3", "--dump-traffic", "--runs-dir", str(runs)
+        ),
+    )
+    assert result.exit_code == 0, result.output
+    out = cli_output(result)
+    assert "[WARN]" in out
+    for flag in ("--scenario", "--count", "--dump-traffic", "--runs-dir"):
+        assert flag in out, flag
+    assert not runs.exists()
 
 
 def test_list_models_dead_endpoint_exit1(tmp_path):

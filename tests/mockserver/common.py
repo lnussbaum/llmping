@@ -19,6 +19,18 @@ async def _read_body(receive) -> bytes:
             return body
 
 
+async def _send_json(send, payload: object) -> None:
+    body = json.dumps(payload).encode()
+    await send(
+        {
+            "type": "http.response.start",
+            "status": 200,
+            "headers": [(b"content-type", b"application/json")],
+        }
+    )
+    await send({"type": "http.response.body", "body": body})
+
+
 async def _send_error(send, status: int, message: str) -> None:
     body = json.dumps({"error": {"message": message}}).encode()
     await send(

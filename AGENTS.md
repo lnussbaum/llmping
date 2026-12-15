@@ -72,16 +72,16 @@ entirely on the command line.
   `ProviderEntry._env_fallback`). Explicit YAML always wins over env
   — including an explicit empty `token: ""` ("no auth", header omitted).
 - `headers:` is an optional name → value map on a provider, sent verbatim on
-  every request (including `--list-models`). Scalar YAML values are
-  stringified (`true` → `"true"`) so unquoted flags work; header names are
-  validated as RFC 7230 tokens and values may not contain CR/LF. Custom
-  headers are applied **after** the built-in auth/`anthropic-version`
-  headers, so an explicit header wins case-insensitively. They are recorded in
-  `--dump-traffic` request headers (credential-bearing names masked by
-  `redact_headers`).
+  every request (including `--list-models` and `--list-models-info`). Scalar
+  YAML values are stringified (`true` → `"true"`) so unquoted flags work;
+  header names are validated as RFC 7230 tokens and values may not contain
+  CR/LF. Custom headers are applied **after** the built-in
+  auth/`anthropic-version` headers, so an explicit header wins
+  case-insensitively. They are recorded in `--dump-traffic` request headers
+  (credential-bearing names masked by `redact_headers`).
 - **`--header` / `-H 'Name: value'`** (repeatable) adds/overrides headers for
-  one run and for `--list-models`; CLI values win over the provider's
-  `headers:` by name (merge in `_client`). Parsing lives in
+  one run and for `--list-models` / `--list-models-info`; CLI values win over
+  the provider's `headers:` by name (merge in `_client`). Parsing lives in
   `config.parse_headers` (first colon splits; value may contain colons,
   missing colon ⇒ exit 2) and shares `_header_value` validation with the
   YAML path. Unlike `--base-url`/`--token` this flag exists because the user
@@ -96,8 +96,8 @@ entirely on the command line.
   exit 2); llmping does not restrict the ladder (servers differ:
   `minimal`/`low`/`medium`/`high`/`xhigh`/`max`), so an unsupported level
   surfaces as the server's own 4xx loss. `--extra-body` still wins, like
-  any payload field. Ignored (with a warning) by `--list-models` and the
-  bare `--scenario` listing.
+  any payload field. Ignored (with a warning) by `--list-models`,
+  `--list-models-info` and the bare `--scenario` listing.
 - `api` selects the **wire protocol**, not the model: `openai` (the default:
   `POST /chat/completions`, `Authorization: Bearer`), `anthropic` (the
   Messages API: `POST /messages`, `x-api-key` + `Authorization: Bearer` +
@@ -106,14 +106,15 @@ entirely on the command line.
   `Authorization: Bearer`, `input` items, `store: false` by default).
   Aliases (`chat`, `claude`, `resp`, `openai-responses`, …) are normalised
   to those canonical names. `--api ...` overrides the provider's setting for
-  one run (and for `--list-models`); it never changes the endpoint or the
-  token. The internal conversation stays OpenAI-chat-shaped (assistant
-  `tool_calls`, `role: "tool"` results); the client translates it to
-  Anthropic `tool_use` / `tool_result` blocks or Responses
-  `function_call` / `function_call_output` items and back, so all scenarios
-  — including the tool pipelines — work on all three. `--list-models` uses
-  `/models` on all three. Anthropic thinking blocks and Responses reasoning
-  items feed `chars`/TTFT but are **not** passed back on tool continuations,
+  one run (and for `--list-models` / `--list-models-info`); it never changes
+  the endpoint or the token. The internal conversation stays
+  OpenAI-chat-shaped (assistant `tool_calls`, `role: "tool"` results); the
+  client translates it to Anthropic `tool_use` / `tool_result` blocks or
+  Responses `function_call` / `function_call_output` items and back, so all
+  scenarios — including the tool pipelines — work on all three.
+  `--list-models` uses `/models` on all three; `--list-models-info` adds
+  `/model/info`. Anthropic thinking blocks and Responses reasoning items feed
+  `chars`/TTFT but are **not** passed back on tool continuations,
   so extended thinking/reasoning + tools is not supported yet.
 - Models are **generation-only** — there is no model `type:` field; `api`
   selects the protocol.
@@ -151,19 +152,42 @@ entirely on the command line.
   names the run's **single** model (a repeated `--model` is exit 2 — one
   model per run, so the report's stats block is flat, not keyed by model);
   `--provider` is optional (env/`default` fallback above).
-  Missing `--model` ⇒ usage error, exit 2. Two model-less query modes
-  need no `--model`: **`llmping --list-models`** — GET
-  `{base_url}/models` via `client.models()` (`_list_models` in cli.py),
-  print the advertised model IDs, exit 0. No ping, no run dir, no `--model`
-  (combining `--list-models` with `--model` → exit 2); run-only flags
-  (`--scenario`, `--extra-body`, `--reasoning-effort`, `--count`,
-  `--interval`, `--runs-dir`, `--dump-traffic`) are ignored with a stderr
-  warning. A failed
-  request (timeout/connect/HTTP) prints the error and exits 1, like a lost ping.
+  Missing `--model` ⇒ usage error, exit 2. Three model-less query modes
+  need no `--model`:
+  - **`llmping --list-models`** — GET `{base_url}/models` via
+    `client.models()` (`_list_models` in cli.py), print the advertised model
+    IDs, exit 0.
+  - **`llmping --list-models-info`** — GET `{base_url}/models` **and**
+    `{base_url}/model/info` (LiteLLM's metadata endpoint; a server without it
+    answers 404) via `client.models_info()` (`_list_models_info` in cli.py),
+    and print every model with **all** the metadata the server gave, as JSON.
+    The join (`_join_model_info` in client.py) drops nothing: each element is
+    the `/models` entry as sent plus `info`, the list of `/model/info`
+    entries naming it (`model_name`, `model_info.key` or
+    `litellm_params.model`; several per name are possible, empty allowed); an
+    entry naming no listed model is appended as a bare `{"info": [entry]}`.
+    A `/models` entry that already has an `info` field keeps it (records then
+    go under `llmping_info`). The metadata has no fixed shape, so table mode
+    prints that JSON under a header line; `--format json` wraps it in the
+    `--list-models` envelope with object-valued `models` (`ModelsInfoReport`).
+    `--hide-null` then drops every null-valued object member from the
+    printed models, at any depth, in both formats (`_hide_null` in cli.py:
+    containers are rebuilt, so the client's lossless data is untouched; a
+    null array *element* stays — a position, not a field). It shapes that
+    listing only: given with a ping, `--list-models` or a bare `--scenario`,
+    it is ignored with a stderr warning (`_HIDE_NULL_IGNORED`; the bare
+    listing lists the flag in `_SCENARIO_LISTING_IGNORES`).
+  Both listings: no ping, no run dir, no `--model` (combining one with
+  `--model` → exit 2, and so is passing both); run-only flags (`--scenario`,
+  `--extra-body`, `--reasoning-effort`, `--count`, `--interval`, `--runs-dir`,
+  `--dump-traffic`) are ignored with a stderr warning. A failed request
+  (timeout/connect/HTTP) prints the error and exits 1, like a lost ping.
   The mock server advertises `MockOpenAIServer.DEFAULT_MODELS`
-  (`gpt-oss-120b`, `mistral-small-4-119b`) on `GET /v1/models` and serves
-  all three dialects (`POST /v1/chat/completions`, Anthropic
-  `POST /v1/messages`, OpenAI `POST /v1/responses`) — and a **bare
+  (`gpt-oss-120b`, `mistral-small-4-119b`) on `GET /v1/models`, serves
+  LiteLLM-shaped records for them on `GET /v1/model/info` (override with
+  `MockOpenAIServer(model_info=[...])`; `serve_model_info=False` removes the
+  route), and serves all three dialects (`POST /v1/chat/completions`,
+  Anthropic `POST /v1/messages`, OpenAI `POST /v1/responses`) — and a **bare
   `--scenario`** lists scenario names (see the scenario bullet above for its
   contract).
 - Client never retries (httpx never retries by default, explicit in code
@@ -215,8 +239,8 @@ entirely on the command line.
 - Conftest exposes one fixture per preset (`mock_server`, `mock_server_failing`,
   `mock_server_think_only`, `mock_server_serial_reader`, `mock_server_empty`,
   `mock_server_wrong_answer`, `mock_server_no_named_tool_choice`,
-  `mock_server_reasoning_passthrough`, `mock_server_content_chunks`) — reuse
-  them; don't hand-roll a server in a test.
+  `mock_server_reasoning_passthrough`, `mock_server_content_chunks`,
+  `mock_server_no_model_info`) — reuse them; don't hand-roll a server in a test.
   For a non-standard preset use `mock_server_factory(**preset_kwargs)`; every
   server it starts is stopped at teardown. The agentic-basic mock
   replays the *unread* mock files (`MOCK_FILES`: `src/fib.py` + `README.md`)

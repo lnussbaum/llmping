@@ -4,7 +4,8 @@ error · 130 Ctrl-C on `--count inf`.
 Single command — no subcommand. Usage shape: `llmping [--provider
 NAME] --model MODEL [--scenario NAME] [--extra-body JSON]
 [--reasoning-effort LEVEL] [--pad N] [--nonce]` (exactly one model per
-run), or `--list-models` for a pure provider query. Endpoints/auth come
+run), or `--list-models` / `--list-models-info` for a pure provider query.
+Endpoints/auth come
 from providers.yaml (with LLMPING_BASE_URL*/LLMPING_TOKEN* env fallback) —
 never from CLI flags, so secrets stay out of shell history and `ps`. What
 to ping is given on the command line (no config.yaml). Nothing is
@@ -67,6 +68,17 @@ class ModelsReport(TypedDict):
     api: str
     base_url: str
     models: list[str]
+
+
+class ModelsInfoReport(TypedDict):
+    """`--list-models-info --format json` payload: each element of `models`
+    is the server's `/models` entry as sent, with the `/model/info` entries
+    naming it attached under `info` (see `LLMClient.models_info`)."""
+
+    provider: str
+    api: str
+    base_url: str
+    models: list[dict[str, Any]]
 
 
 # `quiet` keeps stdout machine-readable in --format json mode. Both consoles
@@ -150,7 +162,13 @@ _SCENARIO_LISTING_IGNORES = (
     "--header",
     "-H",
     "--reasoning-effort",
+    "--hide-null",
 )
+
+# --hide-null shapes --list-models-info output and nothing else: said so
+# wherever it is given without that listing (a ping, --list-models, a bare
+# --scenario), instead of silently leaving nulls in place.
+_HIDE_NULL_IGNORED = "--hide-null only shapes --list-models-info output — ignoring it"
 
 
 class _ScenarioListGroup(typer.core.TyperGroup):
@@ -329,6 +347,72 @@ def _list_models(
     _exit(0)  # never returns
 
 
+def _hide_null(value: Any) -> Any:
+    """``value`` without its null-valued fields, at every depth.
+
+    Only object members go: a null inside an array is a position, not a
+    field, and stays — as do empty containers and the other falsey values
+    (`0`, `false`, `""`). Containers are rebuilt, so the data the client
+    handed back — the server's, as sent — is left untouched.
+    """
+    if isinstance(value, dict):
+        return {k: _hide_null(v) for k, v in value.items() if v is not None}
+    if isinstance(value, list):
+        return [_hide_null(v) for v in value]
+    return value
+
+
+def _list_models_info(
+    prov: ProviderEntry,
+    timeout: float,
+    fmt: str,
+    *,
+    hide_null: bool = False,
+    api: str | None = None,
+    headers: Mapping[str, str] | None = None,
+) -> Never:
+    """`llmping --list-models-info`: GET {base_url}/models and
+    {base_url}/model/info, print every model with all the metadata the
+    server gave for it — as sent, in JSON — and exit 0. `--hide-null` then
+    leaves out every field whose value is null. Either request
+    failing (timeout / transport / HTTP error; a server without
+    /model/info answers 404) prints the error and exits 1, like a lost
+    ping. Pure query: no run dir, no report, nothing pinged.
+    """
+    client = _client(prov, timeout, api=api, headers=headers)
+
+    async def _fetch() -> list[dict[str, Any]]:
+        try:
+            return await client.models_info()
+        finally:
+            await client.close()
+
+    try:
+        models = asyncio.run(_fetch())
+    except RequestError as exc:
+        _err(str(exc))
+        _exit(1)  # never returns
+    if hide_null:
+        models = _hide_null(models)
+    if fmt == "json":
+        payload: ModelsInfoReport = {
+            "provider": prov.name,
+            "api": client.api,
+            "base_url": client.base_url,
+            "models": models,
+        }
+        print(json.dumps(payload, indent=2))
+    else:
+        # The metadata is the server's to define — any field, any nesting —
+        # so there is no table to make of it: the listing is the JSON.
+        console.print(
+            f"models on {escape(prov.name)} ({escape(client.base_url)}) "
+            "and their /model/info records:"
+        )
+        print(json.dumps(models, indent=2))
+    _exit(0)  # never returns
+
+
 def _traffic_dump(dump_traffic: bool, runs_dir: Path, run_dir: rundir.RunDir) -> rundir.TrafficDump:
     """--dump-traffic capture sink → run dir traffic-<seq>.jsonl."""
     if not dump_traffic:
@@ -453,6 +537,19 @@ def cli(
         "--list-models",
         help="List the models the provider advertises (GET /models) and exit",
     ),
+    list_models_info: bool = typer.Option(
+        False,
+        "--list-models-info",
+        help=(
+            "List the models with all the metadata the server provides "
+            "(GET /models + GET /model/info, as JSON) and exit"
+        ),
+    ),
+    hide_null: bool = typer.Option(
+        False,
+        "--hide-null",
+        help="With --list-models-info: leave out every field whose value is null",
+    ),
     version: bool = typer.Option(
         None,
         "-V",
@@ -489,9 +586,15 @@ def cli(
         # name the fallback so the user can see what was tried
         _err(f"{exc} (provider resolution: --provider > $LLMPING_PROVIDER > 'default')")
         _exit(2)  # never returns
-    if list_models:
+    # Both listings are pure queries: no ping, no --model, no run dir. They
+    # answer different questions, so one at a time.
+    listing = "--list-models-info" if list_models_info else "--list-models" if list_models else None
+    if listing:
+        if list_models and list_models_info:
+            _err("pass either --list-models or --list-models-info, not both (exit 2)")
+            _exit(2)  # never returns
         if model:
-            _err("--list-models pings nothing — drop --model (exit 2)")
+            _err(f"{listing} pings nothing — drop --model (exit 2)")
             _exit(2)  # never returns
         ignored = [
             flag
@@ -507,12 +610,18 @@ def cli(
             if _explicit(ctx, name)
         ]
         if ignored:
-            _warn(f"--list-models pings nothing — ignoring {', '.join(ignored)}")
+            _warn(f"{listing} pings nothing — ignoring {', '.join(ignored)}")
+        if hide_null and not list_models_info:
+            _warn(_HIDE_NULL_IGNORED)
+        if list_models_info:
+            _list_models_info(
+                prov, timeout, fmt, hide_null=hide_null, api=api, headers=cli_headers
+            )  # never returns
         _list_models(prov, timeout, fmt, api=api, headers=cli_headers)  # never returns
     if not model:
         _err(
-            "missing --model (or pass --list-models, or a bare --scenario, "
-            "for the model-less queries)"
+            "missing --model (or pass --list-models or --list-models-info, or a "
+            "bare --scenario, for the model-less queries)"
         )
         _exit(2)  # never returns
     if len(model) > 1:
@@ -549,6 +658,8 @@ def cli(
     if not (math.isfinite(timeout) and timeout > 0):
         _err("--timeout must be a finite number > 0")
         _exit(2)  # never returns
+    if hide_null:
+        _warn(_HIDE_NULL_IGNORED)
 
     # The run dir exists only for --dump-traffic (it holds the exchange
     # logs and nothing else — the report is stdout-only). Named

@@ -121,7 +121,7 @@ Set `api: anthropic` for Claude's Messages API (`/messages`, `x-api-key` and
 `Authorization: Bearer` plus `anthropic-version`), or `api: responses` for
 OpenAI's Responses API (`/responses`). Aliases such as `chat`, `claude`, `resp`, and
 `openai-responses` are accepted and normalised in the report. Streaming,
-usage/cached tokens, `--list-models`, and all scenarios — including tool use —
+usage/cached tokens, `--list-models` / `--list-models-info`, and all scenarios — including tool use —
 work on all three protocols. Anthropic thinking blocks and Responses
 reasoning items are counted in `chars=` but are not sent back on tool
 continuations, so extended thinking/reasoning with tools is not supported yet.
@@ -145,7 +145,8 @@ values such as `minimal`, `xhigh`, or `max` work too. `--extra-body` still
 overrides it, like any other payload field.
 
 A provider may carry extra request headers via `headers:` (a name → value
-map, sent verbatim on every request, including `--list-models`). Values are
+map, sent verbatim on every request, including `--list-models` and
+`--list-models-info`). Values are
 stringified, so unquoted YAML scalars like `true` work; an explicit header
 wins case-insensitively over llmping's built-in `Authorization` / `x-api-key` /
 `anthropic-version` defaults. Names matching a credential-bearing header
@@ -195,6 +196,7 @@ llmping --provider prod --model gpt-oss-120b --pad 8000   # grow the prompt; ser
 llmping --provider prod --model gpt-oss-120b --nonce --pad 8000   # + bust the KV cache: true cold prefill each round
 llmping --provider prod --api anthropic --model claude-sonnet-4-5  # override the provider's wire protocol for this run
 llmping --provider prod --list-models                    # query mode: list the provider's advertised models, then exit
+llmping --provider prod --list-models-info                 # query mode: the models with all the metadata the server gives (JSON), then exit
 ```
 
 `--provider NAME` picks the provider; it's optional — without it the run
@@ -204,8 +206,9 @@ repeating `--model` is a usage error — run one llmping per model.
 
 Run flags: `--providers`, `--api openai|anthropic|responses` (aliases such as
 `chat`, `claude`, and `resp` are accepted; overrides the provider's wire
-protocol for this run and for `--list-models`; the endpoint and token still
-come from providers.yaml), `--runs-dir`, `--dump-traffic` (log
+protocol for this run and for `--list-models` / `--list-models-info`; the
+endpoint and token still come from providers.yaml), `--runs-dir`,
+`--dump-traffic` (log
 every HTTP exchange — raw + decoded — to
 `<runs-dir>/<provider>_<model>_<scenario>_<ts>/traffic-<seq>.jsonl`),
 `--pad N` (N chars of inert padding appended to the first user message —
@@ -226,13 +229,43 @@ input_tokens, cached_tokens, chars, turns — flat, not keyed by model.
 The `--list-models --format json` payload carries `provider`, `api`,
 `base_url`, and `models`.
 
+`--list-models-info` lists the models with **all** the metadata the server
+provides, as JSON. It reads `GET {base_url}/models` and
+`GET {base_url}/model/info` (the LiteLLM proxy's metadata endpoint — `mode`,
+token limits, capability flags, pricing…; other servers usually answer 404)
+and keeps every field as sent. Each element of `models` is the server's
+`/models` entry, plus `info`: the `/model/info` entries naming that model (by
+`model_name`, `model_info.key` or `litellm_params.model`) — several when one
+name fronts several deployments, empty when none. An entry naming no listed
+model is appended as a bare `{"info": [entry]}`, so nothing the server sent
+is left out:
+
+```bash
+llmping --provider prod --list-models-info --format json | jq '.models[] | {id, mode: .info[0].model_info.mode}'
+```
+
+Servers often send many fields as `null` (a capability a model lacks, a
+price they don't publish). `--hide-null` leaves out every field whose value
+is `null`, at any depth and in either format; a `null` inside an array is a
+position, not a field, and stays. Elsewhere the option has nothing to act on
+and is ignored with a warning.
+
+```bash
+llmping --provider prod --list-models-info --hide-null
+```
+
+The metadata has no fixed shape to turn into a table, so the default format
+prints that JSON as well, under a line naming the provider. A server without
+`/model/info` fails the query: the 404 is printed and llmping exits 1 — use
+`--list-models` there.
+
 The CLI is one command — no subcommand.
 Short options: `-p` provider, `-a` api, `-m` model, `-s` scenario, `-c` count,
 `-i` interval, `-t` timeout, `-H` header, `-d` dump-traffic, `-f` format, `-l`
 list-models, `-V` version, `-h` help (values attach too: `-mmistral`,
 `-fjson`).
 
-Exit codes: `0` ok · `1` degraded (ping loss, or a failed `--list-models` request) ·
+Exit codes: `0` ok · `1` degraded (ping loss, or a failed `--list-models` / `--list-models-info` request) ·
 `2` config/usage error · `130` interrupted `--count inf`.
 
 ## Recurring monitoring

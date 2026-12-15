@@ -8,7 +8,7 @@ latency and loss semantics.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any
 
 import httpx
@@ -28,12 +28,91 @@ __all__ = [
 ]
 
 
+def _model_entry(entry: Any) -> dict[str, Any]:
+    """Validate one `/models` element: an object with a non-empty string id."""
+    if not isinstance(entry, dict) or not isinstance(entry.get("id"), str):
+        raise ValueError("every model entry must have a string id")
+    if not entry["id"]:
+        raise ValueError("model ids must be non-empty")
+    return entry
+
+
+def _info_entry(entry: Any) -> dict[str, Any]:
+    """Validate one `/model/info` element: an object, nothing more. Its
+    fields are the server's to define, and are passed through untouched."""
+    if not isinstance(entry, dict):
+        raise ValueError("every model info entry must be an object")
+    return entry
+
+
+def _info_names(entry: dict[str, Any]) -> set[str]:
+    """Every name a `/model/info` entry answers to.
+
+    The id `/models` advertises can be the deployment's public name
+    (`model_name`), LiteLLM's own key (`model_info.key`) or the upstream
+    model string (`litellm_params.model`) — the same three aliases the
+    opencode-litellm plugin indexes an entry under.
+    """
+    model_info = entry.get("model_info")
+    params = entry.get("litellm_params")
+    candidates = (
+        entry.get("model_name"),
+        model_info.get("key") if isinstance(model_info, dict) else None,
+        params.get("model") if isinstance(params, dict) else None,
+    )
+    return {name for name in candidates if isinstance(name, str) and name}
+
+
+def _with_info(model: dict[str, Any], records: list[dict[str, Any]]) -> dict[str, Any]:
+    """A copy of ``model`` carrying its `/model/info` ``records``.
+
+    The records go under ``info`` — unless the server's own entry already
+    has a field of that name: that one stays as sent, and the records go
+    under ``llmping_info`` instead. The join must never drop server data.
+    """
+    key = "info"
+    if key in model:
+        key = "llmping_info"
+        if key in model:
+            raise RequestError(
+                f"cannot attach /model/info records to model {model['id']!r}: "
+                "its /models entry already has `info` and `llmping_info` fields"
+            )
+    return {**model, key: records}
+
+
+def _join_model_info(
+    models: list[dict[str, Any]], info: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Attach to each `/models` entry the `/model/info` entries naming it.
+
+    An entry is attached to every model whose id is one of its names, in
+    server order, so one name fronting several deployments yields several
+    records (and overlapping aliases can repeat an entry under two models).
+    An entry naming no listed model is appended on its own, as a bare
+    ``{"info": [entry]}``: everything the server sent is in the result.
+    """
+    by_name: dict[str, list[int]] = {}
+    for i, entry in enumerate(info):
+        for name in _info_names(entry):
+            by_name.setdefault(name, []).append(i)
+    attached: set[int] = set()
+    joined: list[dict[str, Any]] = []
+    for model in models:
+        indices = by_name.get(model["id"], [])
+        attached.update(indices)
+        joined.append(_with_info(model, [info[i] for i in indices]))
+    joined.extend({"info": [entry]} for i, entry in enumerate(info) if i not in attached)
+    return joined
+
+
 class LLMClient:
     """One async client for ping, with a stable public API.
 
     ``base_url`` is the API prefix; chat uses `/chat/completions` (OpenAI),
     `/messages` (Anthropic), or `/responses` (OpenAI Responses); model
-    discovery uses `/models` on every dialect.
+    discovery uses `/models` on every dialect, and `models_info()` adds the
+    server's `/model/info` records to it.
     """
 
     def __init__(
@@ -91,32 +170,30 @@ class LLMClient:
     async def __aexit__(self, *exc: Any) -> None:
         await self.close()
 
-    async def models(self) -> list[str]:
-        """List the model IDs the server advertises (GET {base_url}/models).
+    async def _listing(
+        self, path: str, entry_ok: Callable[[Any], dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """GET ``path`` → the objects under ``data``, verbatim, in server order.
 
-        Standard OpenAI-compatible discovery endpoint. Returns the `id` of
-        every entry in `data`, in server order. Raises RequestError on
-        transport/HTTP errors (no retries, like `chat`).
+        Both listing endpoints answer the same envelope, `{"data": [...]}`;
+        ``entry_ok`` validates one element (raising ValueError) and returns
+        it. A malformed body is recorded and raised as a RequestError, the
+        same as an HTTP or transport failure (no retries).
         """
-        resp = await self._transport._request("GET", "/models")
+        resp = await self._transport._request("GET", path)
         data: Any = None
+        entries: list[dict[str, Any]] = []
         try:
             data = resp.json()
             if not isinstance(data, dict):
                 raise ValueError("response is not a JSON object")
-            entries = data.get("data")
-            if not isinstance(entries, list):
+            raw = data.get("data")
+            if not isinstance(raw, list):
                 raise ValueError("data must be a list")
-            ids: list[str] = []
-            for entry in entries:
-                if not isinstance(entry, dict) or not isinstance(entry.get("id"), str):
-                    raise ValueError("every model entry must have a string id")
-                if not entry["id"]:
-                    raise ValueError("model ids must be non-empty")
-                ids.append(entry["id"])
+            entries = [entry_ok(entry) for entry in raw]
         except ValueError as e:
             self._transport._record_exchange(
-                "/models",
+                path,
                 None,
                 resp.status_code,
                 dict(resp.headers),
@@ -125,9 +202,9 @@ class LLMClient:
                 method="GET",
                 note=f"invalid response: {e}",
             )
-            raise RequestError(f"invalid /models response: {e}") from e
+            raise RequestError(f"invalid {path} response: {e}") from e
         self._transport._record_exchange(
-            "/models",
+            path,
             None,
             resp.status_code,
             dict(resp.headers),
@@ -135,7 +212,38 @@ class LLMClient:
             decoded=data,
             method="GET",
         )
-        return ids
+        return entries
+
+    async def models(self) -> list[str]:
+        """List the model IDs the server advertises (GET {base_url}/models).
+
+        Standard OpenAI-compatible discovery endpoint. Returns the `id` of
+        every entry in `data`, in server order. Raises RequestError on
+        transport/HTTP errors (no retries, like `chat`).
+        """
+        return [entry["id"] for entry in await self._listing("/models", _model_entry)]
+
+    async def models_info(self) -> list[dict[str, Any]]:
+        """List the server's models with all the metadata it provides for them.
+
+        Two requests: GET {base_url}/models, then GET {base_url}/model/info
+        (the LiteLLM proxy's metadata endpoint — `mode`, token limits,
+        capability flags, pricing…; other servers usually answer 404).
+        Each element is the server's `/models` entry untouched, plus `info`:
+        every `/model/info` entry naming that model (by `model_name`,
+        `model_info.key` or `litellm_params.model`), in server order and
+        passed through as sent. One name can front several deployments, so
+        `info` is a list — empty when nothing matched. A `/models` entry
+        that already has an `info` field keeps it, and its records go under
+        `llmping_info`. An entry naming no listed model is appended as a
+        bare `{"info": [entry]}`, so nothing the server sent is dropped.
+
+        Raises RequestError when either request fails or answers a malformed
+        body (no retries).
+        """
+        models = await self._listing("/models", _model_entry)
+        info = await self._listing("/model/info", _info_entry)
+        return _join_model_info(models, info)
 
     async def chat(
         self,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from typing import Any
 
 import httpx
 import pytest
@@ -1588,6 +1589,133 @@ async def test_models_list_error():
     async with LLMClient("http://127.0.0.1:1/v1", timeout=1.0) as c:
         with pytest.raises(RequestError):
             await c.models()
+
+
+def _listing_client(
+    models: Any, info: Any, *, info_status: int = 200
+) -> tuple[LLMClient, list[httpx.Request]]:
+    """Client whose `/models` and `/model/info` answer canned bodies.
+
+    `info` is JSON-encoded, or sent raw when it is bytes (a malformed body).
+    Every request is kept, in order, in the returned list.
+    """
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if request.url.path == "/v1/models":
+            return httpx.Response(200, json=models)
+        if isinstance(info, bytes):
+            return httpx.Response(info_status, content=info)
+        return httpx.Response(info_status, json=info)
+
+    return LLMClient("http://stub/v1", "tok", http_transport=httpx.MockTransport(handler)), seen
+
+
+async def test_models_info(mock_server):
+    # GET /models, then GET /model/info: each advertised entry as sent, with
+    # the record naming it attached under `info`.
+    async with LLMClient(mock_server.base_url) as c:
+        joined = await c.models_info()
+    assert [m["id"] for m in joined] == MockOpenAIServer.DEFAULT_MODELS
+    assert [m["info"] for m in joined] == [[record] for record in MockOpenAIServer().model_info]
+
+
+async def test_models_info_joins_every_alias_and_drops_nothing():
+    a_one = {"model_name": "a", "litellm_params": {"model": "upstream/a"}}
+    a_two = {"model_name": "a", "litellm_params": {"model": "upstream/a", "rpm": 9}}
+    by_key = {"model_name": "alias-b", "model_info": {"key": "b"}}  # via model_info.key
+    by_params = {
+        "model_name": "alias-c",
+        "litellm_params": {"model": "c"},
+    }  # via litellm_params.model
+    both = {"model_name": "b", "litellm_params": {"model": "c"}}  # names two listed models
+    ghost = {"model_name": "ghost", "model_info": {"mode": "embedding"}}  # names none
+    nameless = {"model_info": {"mode": "audio"}}  # has no name at all
+    info = [a_one, ghost, by_key, by_params, nameless, a_two, both]
+    client, seen = _listing_client(
+        {"data": [{"id": "a", "owned_by": "x"}, {"id": "b"}, {"id": "c"}, {"id": "d"}]},
+        {"data": info},
+    )
+    async with client as c:
+        joined = await c.models_info()
+    assert joined == [
+        {"id": "a", "owned_by": "x", "info": [a_one, a_two]},  # two deployments, one name
+        {"id": "b", "info": [by_key, both]},
+        {"id": "c", "info": [by_params, both]},
+        {"id": "d", "info": []},  # nothing names it: still listed, without records
+        {"info": [ghost]},  # appended in server order…
+        {"info": [nameless]},
+    ]
+    # Two authenticated GETs, /models first — one client, one connection pool.
+    assert [(r.method, r.url.path) for r in seen] == [
+        ("GET", "/v1/models"),
+        ("GET", "/v1/model/info"),
+    ]
+    assert all(r.headers["authorization"] == "Bearer tok" for r in seen)
+
+
+async def test_models_info_records_both_exchanges():
+    dumps: list[dict] = []
+    client, _ = _listing_client({"data": [{"id": "a"}]}, {"data": [{"model_name": "a"}]})
+    client._dump = dumps.append
+    async with client as c:
+        await c.models_info()
+    assert [d["kind"] for d in dumps] == ["models", "model.info"]
+    assert all(d["request"]["method"] == "GET" for d in dumps)
+    assert dumps[1]["response"]["body"] == {"data": [{"model_name": "a"}]}
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [b"not json", b"[]", b'{"data": {}}', b'{"data": ["x"]}', b'{"data": [null]}'],
+)
+async def test_models_info_malformed_info_is_a_request_error(bad):
+    # /model/info answers the same {"data": [...]} envelope as /models; a
+    # body that doesn't is a failed request, never an empty listing.
+    dumps: list[dict] = []
+    client, _ = _listing_client({"data": [{"id": "a"}]}, bad)
+    client._dump = dumps.append
+    async with client as c:
+        with pytest.raises(RequestError, match="invalid /model/info response"):
+            await c.models_info()
+    assert len(dumps) == 2  # the /models exchange, then the invalid one
+    assert dumps[1]["note"].startswith("invalid response: ")
+
+
+async def test_models_info_http_error_is_a_request_error():
+    # A server without /model/info answers 404 there: reported as the failed
+    # request it is.
+    client, _ = _listing_client(
+        {"data": [{"id": "a"}]}, {"error": {"message": "not found"}}, info_status=404
+    )
+    async with client as c:
+        with pytest.raises(RequestError, match="HTTP 404"):
+            await c.models_info()
+
+
+async def test_models_info_keeps_a_server_info_field():
+    # The records go under `info` — unless the server's own /models entry
+    # already has a field of that name: it stays as sent, and the records
+    # move to `llmping_info`.
+    client, _ = _listing_client(
+        {"data": [{"id": "a", "info": {"server": "field"}}]}, {"data": [{"model_name": "a"}]}
+    )
+    async with client as c:
+        joined = await c.models_info()
+    assert joined == [
+        {"id": "a", "info": {"server": "field"}, "llmping_info": [{"model_name": "a"}]}
+    ]
+
+
+async def test_models_info_refuses_to_overwrite_server_fields():
+    # Both names taken: refuse rather than drop what the server sent.
+    client, _ = _listing_client(
+        {"data": [{"id": "a", "info": 1, "llmping_info": 2}]}, {"data": [{"model_name": "a"}]}
+    )
+    async with client as c:
+        with pytest.raises(RequestError, match="cannot attach /model/info records"):
+            await c.models_info()
 
 
 @pytest.mark.parametrize("api", ["openai", "anthropic", "responses"])

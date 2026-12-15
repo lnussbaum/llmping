@@ -138,6 +138,13 @@ def mock_server_content_chunks(mock_server_factory: ServerFactory) -> _ServerCon
 
 
 @pytest.fixture
+def mock_server_no_model_info(mock_server_factory: ServerFactory) -> _ServerController:
+    # A plain OpenAI-compatible server (vLLM, Mistral, OpenAI…) has no
+    # /model/info route: it answers 404 where LiteLLM serves model metadata.
+    return mock_server_factory(serve_model_info=False)
+
+
+@pytest.fixture
 def providers_path(tmp_path, mock_server):
     p = tmp_path / "providers.yaml"
     p.write_text(
