@@ -48,13 +48,16 @@ def _responses_item_call(call_id: str, name: str, args: dict) -> dict:
     }
 
 
-async def _send_responses_json(send, response: dict) -> None:
+async def _send_responses_json(send, srv, response: dict) -> None:
     body = json.dumps(response).encode()
     await send(
         {
             "type": "http.response.start",
             "status": 200,
-            "headers": [(b"content-type", b"application/json")],
+            "headers": [
+                (b"content-type", b"application/json"),
+                (b"llm_provider-x-litellm-model-api-base", srv.MODEL_API_BASE.encode()),
+            ],
         }
     )
     await send({"type": "http.response.body", "body": body})
@@ -69,7 +72,10 @@ async def _stream_responses(send, srv, items: list[dict], usage: dict) -> None:
         {
             "type": "http.response.start",
             "status": 200,
-            "headers": [(b"content-type", b"text/event-stream")],
+            "headers": [
+                (b"content-type", b"text/event-stream"),
+                (b"llm_provider-x-litellm-model-api-base", srv.MODEL_API_BASE.encode()),
+            ],
         }
     )
     await asyncio.sleep(srv.first_chunk_ms / 1000.0)
@@ -265,4 +271,4 @@ async def _handle_responses(send, srv: MockOpenAIServer, body: bytes) -> None:
     if data.get("stream"):
         await _stream_responses(send, srv, output, usage)
     else:
-        await _send_responses_json(send, response)
+        await _send_responses_json(send, srv, response)

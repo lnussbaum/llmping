@@ -24,7 +24,7 @@ def _anthropic_usage(prompt_chars: int, completion_tokens: int, system_chars: in
 
 
 async def _send_anthropic_json(
-    send, model: str, blocks: list[dict], usage: dict, stop_reason: str
+    send, srv, model: str, blocks: list[dict], usage: dict, stop_reason: str
 ) -> None:
     payload = {
         "id": "msg_mock",
@@ -40,7 +40,10 @@ async def _send_anthropic_json(
         {
             "type": "http.response.start",
             "status": 200,
-            "headers": [(b"content-type", b"application/json")],
+            "headers": [
+                (b"content-type", b"application/json"),
+                (b"llm_provider-x-litellm-model-api-base", srv.MODEL_API_BASE.encode()),
+            ],
         }
     )
     await send({"type": "http.response.body", "body": body})
@@ -57,7 +60,10 @@ async def _stream_anthropic(
         {
             "type": "http.response.start",
             "status": 200,
-            "headers": [(b"content-type", b"text/event-stream")],
+            "headers": [
+                (b"content-type", b"text/event-stream"),
+                (b"llm_provider-x-litellm-model-api-base", srv.MODEL_API_BASE.encode()),
+            ],
         }
     )
     await asyncio.sleep(srv.first_chunk_ms / 1000.0)
@@ -193,4 +199,4 @@ async def _handle_anthropic(send, srv: MockOpenAIServer, body: bytes) -> None:
     if data.get("stream"):
         await _stream_anthropic(send, srv, model, blocks, usage, stop_reason)
     else:
-        await _send_anthropic_json(send, model, blocks, usage, stop_reason)
+        await _send_anthropic_json(send, srv, model, blocks, usage, stop_reason)

@@ -2106,3 +2106,130 @@ async def test_openai_stream_null_then_numeric_choice_index_is_rejected():
     async with _stream_client(*chunks) as c:
         with pytest.raises(RequestError, match="multiple choices"):
             await c.chat("m", [{"role": "user", "content": "hi"}], stream=True)
+
+
+# --- fingerprint fields (llmping.fingerprint) ---------------------------------
+#
+# Every reply carries the fingerprint fields the server sent: the top-level
+# response members and the response headers named in llmping.fingerprint.
+# The mock sends `system_fingerprint` on chat replies (OpenAI's shape) and a
+# LiteLLM-style `llm_provider-x-litellm-model-api-base` header on every POST
+# answer; canned bodies cover the member on the other two dialects.
+
+_FP_MEMBER = MockOpenAIServer.SYSTEM_FINGERPRINT
+_FP_HEADER = "llm_provider-x-litellm-model-api-base"
+_FP_BASE = MockOpenAIServer.MODEL_API_BASE
+
+
+@pytest.mark.parametrize("api", ["openai", "anthropic", "responses"])
+@pytest.mark.parametrize("stream", [True, False])
+async def test_fingerprint_from_mock_server(mock_server, api, stream):
+    # The header is on every POST answer of every dialect; the chat dialect
+    # also carries the `system_fingerprint` member — on the plain body and
+    # on the streamed chunks alike.
+    expected = {_FP_HEADER: _FP_BASE}
+    if api == "openai":
+        expected = {"system_fingerprint": _FP_MEMBER, **expected}
+    async with LLMClient(mock_server.base_url, "tok", api=api) as c:
+        res = await c.chat(
+            "m",
+            [{"role": "user", "content": "Reply with the single word: pong."}],
+            stream=stream,
+        )
+    assert res.content == "pong"
+    assert res.fingerprint == expected
+
+
+async def test_openai_stream_fingerprint_takes_the_first_real_chunk_value():
+    # OpenAI repeats system_fingerprint on every chunk, and a server that
+    # has none (vLLM) sends the member as null: a null is skipped, and the
+    # first real value is the reply's.
+    chunks = _sse(
+        {**_chat_chunk({"content": "po"}), "system_fingerprint": None},
+        {**_chat_chunk({"content": "ng"}, "stop"), "system_fingerprint": "fp_first"},
+        {"choices": [], "usage": {}, "system_fingerprint": "fp_later"},
+        "[DONE]",
+    )
+    async with _stream_client(chunks) as c:
+        res = await c.chat("m", [{"role": "user", "content": "hi"}], stream=True)
+    assert res.content == "pong"
+    assert res.fingerprint == {"system_fingerprint": "fp_first"}
+
+
+async def test_openai_plain_fingerprint_reads_body_member_and_header():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={_FP_HEADER: _FP_BASE},
+            json={
+                "system_fingerprint": "fp_abc",
+                "choices": [{"message": {"content": "pong"}, "finish_reason": "stop"}],
+            },
+        )
+
+    async with LLMClient("http://stub/v1", http_transport=httpx.MockTransport(handler)) as c:
+        res = await c.chat("m", [{"role": "user", "content": "hi"}])
+    assert res.fingerprint == {"system_fingerprint": "fp_abc", _FP_HEADER: _FP_BASE}
+
+
+async def test_responses_fingerprint_comes_from_the_terminal_envelope():
+    # Plain: the response object. Stream: the terminal event carries the
+    # whole response object, which is the reply's — not an earlier
+    # lifecycle event's partial one.
+    body = json.dumps(
+        {"object": "response", "status": "completed", "system_fingerprint": "fp_resp", "output": []}
+    ).encode()
+    async with _stream_client(body, api="responses") as c:
+        res = await c.chat("m", [{"role": "user", "content": "hi"}])
+    assert res.fingerprint == {"system_fingerprint": "fp_resp"}
+
+    chunks = _sse(
+        {
+            "type": "response.created",
+            "response": {"status": "in_progress", "system_fingerprint": "fp_created", "output": []},
+        },
+        {
+            "type": "response.completed",
+            "response": {"status": "completed", "system_fingerprint": "fp_done", "output": []},
+        },
+    )
+    async with _stream_client(chunks, api="responses") as c:
+        res = await c.chat("m", [{"role": "user", "content": "hi"}], stream=True)
+    assert res.fingerprint == {"system_fingerprint": "fp_done"}
+
+
+async def test_anthropic_fingerprint_comes_from_the_message_object():
+    # Plain: the message body. Stream: the `message_start` event's message.
+    body = json.dumps(
+        {
+            "content": [{"type": "text", "text": "pong"}],
+            "stop_reason": "end_turn",
+            "system_fingerprint": "fp_msg",
+        }
+    ).encode()
+    async with _stream_client(body, api="anthropic") as c:
+        res = await c.chat("m", [{"role": "user", "content": "hi"}])
+    assert res.fingerprint == {"system_fingerprint": "fp_msg"}
+
+    chunks = _sse(
+        {"type": "message_start", "message": {"content": [], "system_fingerprint": "fp_msg"}},
+        {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "text_delta", "text": "pong"},
+        },
+        {"type": "message_stop"},
+    )
+    async with _stream_client(chunks, api="anthropic") as c:
+        res = await c.chat("m", [{"role": "user", "content": "hi"}], stream=True)
+    assert res.content == "pong"
+    assert res.fingerprint == {"system_fingerprint": "fp_msg"}
+
+
+async def test_fingerprint_is_empty_when_the_server_sends_none():
+    # A server that sends no fingerprint field is still a healthy server.
+    chunk = _sse(_chat_chunk({"content": "pong"}, "stop"), "[DONE]")
+    async with _stream_client(chunk) as c:
+        res = await c.chat("m", [{"role": "user", "content": "hi"}], stream=True)
+    assert res.content == "pong"
+    assert res.fingerprint == {}

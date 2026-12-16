@@ -60,6 +60,11 @@ class ChatResult:
     e2e_ms: float | None = None
     streamed: bool = False
     usage_source: str = "none"  # "server" | "none"
+    # Fingerprint fields the reply carried (see llmping.fingerprint): the
+    # response members and headers that name the backend that answered,
+    # keyed by field name (headers lowercase). Empty when the server sent
+    # none — a reply is not less of a reply for it.
+    fingerprint: dict[str, Any] = field(default_factory=dict)
 
     @property
     def output_tokens(self) -> int | None:

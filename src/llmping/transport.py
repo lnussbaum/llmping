@@ -11,7 +11,7 @@ import asyncio
 import time
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Literal
 
 import httpx
@@ -28,8 +28,11 @@ ERROR_BODY_LIMIT = 64 * 1024
 
 @dataclass
 class StreamTrace:
-    """Transport timing exposed to a dialect after normal stream completion."""
+    """What the transport knows about one stream, for the dialect reading it:
+    the response headers (filled in before the first event is yielded) and,
+    once the stream completes normally, the moment it ended."""
 
+    headers: dict[str, str] = field(default_factory=dict)
     end_t: float | None = None
 
 
@@ -237,6 +240,7 @@ class HttpTransport:
             ):
                 status = resp.status_code
                 resp_headers = dict(resp.headers)
+                trace.headers = resp_headers
                 if resp.status_code >= 400:
                     body = await self._error_body(resp)
                     record(body=body, include_frames=False)

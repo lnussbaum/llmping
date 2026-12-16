@@ -9,6 +9,14 @@ class MockOpenAIServer:
     """Config for the mock: chunk timing and error injection."""
 
     DEFAULT_MODELS = ["gpt-oss-120b", "mistral-small-4-119b"]
+    # Fingerprint ground truth. Every chat reply carries this top-level
+    # member (OpenAI's `system_fingerprint` names the backend configuration
+    # the model ran with — on every chunk of a stream, as OpenAI does), and
+    # every POST answer on every dialect carries this header: a LiteLLM
+    # proxy names the upstream it called as `x-litellm-model-api-base`, and
+    # forwards an upstream's own headers under a `llm_provider-` prefix.
+    SYSTEM_FINGERPRINT = "fp_mock"
+    MODEL_API_BASE = "http://mock.invalid/v1"
 
     def __init__(
         self,
@@ -53,7 +61,7 @@ class MockOpenAIServer:
                 "model_name": name,
                 "litellm_params": {
                     "model": f"upstream/{name}",
-                    "api_base": "http://mock.invalid/v1",
+                    "api_base": self.MODEL_API_BASE,
                 },
                 "model_info": {
                     "id": name,

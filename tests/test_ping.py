@@ -8,10 +8,11 @@ from dataclasses import replace
 
 import pytest
 
-from llmping.client import ChatResult, LLMClient, ToolCall, Usage
+from llmping.client import ChatResult, LLMClient, RequestError, ToolCall, Usage
 from llmping.config import ConfigError, Target
 from llmping.ping import _run_scenario, run_ping
 from llmping.scenario import BUGGY_HELLO, FIXED_HELLO, HELLO_PATH, load_scenario
+from tests.mockserver import MockOpenAIServer
 
 
 def _cfg(model: str = "m", scenario: str = "pingpong") -> list[Target]:
@@ -979,3 +980,120 @@ async def test_ping_sums_only_turns_and_rounds_that_report_usage():
     assert summary["tokens"] == 5
     assert summary["input_tokens"] == 10
     assert summary["cached_tokens"] == 2
+
+
+# --- fingerprint fields (llmping.fingerprint) ---------------------------------
+
+_A = {"system_fingerprint": "fp_a", "llm_provider-x-litellm-model-api-base": "http://a.invalid/v1"}
+_B = {"system_fingerprint": "fp_b", "llm_provider-x-litellm-model-api-base": "http://b.invalid/v1"}
+
+
+async def test_ping_keeps_the_turns_fingerprints_apart():
+    # Every turn is its own request, and a gateway may route the turns of
+    # one session to different upstreams: the round then carries both
+    # fingerprints, in the order they answered — not one merged, not the
+    # last one only.
+    answer = "src/fib.py defines fib; the magic constant is 42."
+    target = Target(model="m", scenario="agentic-basic")
+    rerouted = _ScriptedClient(
+        [
+            replace(_tool_reply("read_file", {"path": "src/fib.py"}), fingerprint=_A),
+            replace(_answer_reply(answer), fingerprint=_B),
+        ]
+    )
+    probe = await _run_scenario(rerouted, target, load_scenario("agentic-basic"))
+    assert probe["ok"] is True, probe["error"]
+    assert probe["fingerprints"] == [_A, _B]
+    # One backend for both turns: its fingerprint once per turn (the tally
+    # counts turns, and the display drops the repeats)
+    same = _ScriptedClient(
+        [
+            replace(_tool_reply("read_file", {"path": "src/fib.py"}), fingerprint=_A),
+            replace(_answer_reply(answer), fingerprint=_A),
+        ]
+    )
+    probe = await _run_scenario(same, target, load_scenario("agentic-basic"))
+    assert probe["ok"] is True, probe["error"]
+    assert probe["fingerprints"] == [_A, _A]
+
+
+class _DroppingTurnClient(_ScriptedClient):
+    """Scripted replies until a given turn, which fails like a dead request."""
+
+    def __init__(self, replies, fail_at: int):
+        super().__init__(replies)
+        self.fail_at = fail_at
+
+    async def chat(self, model, messages, **kw):  # type: ignore[no-untyped-def]
+        if len(self.requests) + 1 == self.fail_at:
+            raise RequestError("HTTP 503: model is loading", status=503)
+        return await super().chat(model, messages, **kw)
+
+
+async def test_ping_lost_round_keeps_the_fingerprints_that_answered():
+    # A round lost on turn 3 still names the backends that answered turns 1
+    # and 2: they did reply — and which backend is the flaky one is exactly
+    # the question a fingerprint answers.
+    client = _DroppingTurnClient(
+        [
+            replace(_tool_reply("read_source", {"path": HELLO_PATH}), fingerprint=_A),
+            replace(
+                _tool_reply("write_source", {"path": HELLO_PATH, "content": FIXED_HELLO}),
+                fingerprint=_B,
+            ),
+        ],
+        fail_at=3,
+    )
+    stats, _ = await run_ping(client, _cfg(scenario="agentic"), count=1, interval=0)
+    sample = stats[0].samples[0]
+    assert sample.ok is False
+    assert sample.turns == 2
+    assert "turn 3 failed" in (sample.error or "")
+    assert sample.fingerprints == [_A, _B]
+    assert stats[0].fingerprints() == [
+        {"fingerprint": _A, "turns": 1},
+        {"fingerprint": _B, "turns": 1},
+    ]
+
+
+async def test_ping_fingerprints_are_tallied_per_turn_in_first_seen_order():
+    # Three rounds answered by A, B, then A again: two distinct
+    # fingerprints, in the order first seen, counted per turn that carried
+    # them. A fingerprint is the same whatever order its fields come in.
+    same_a_other_order = dict(reversed(list(_A.items())))
+    client = _ScriptedClient(
+        [
+            replace(_answer_reply("pong"), fingerprint=_A),
+            replace(_answer_reply("pong"), fingerprint=_B),
+            replace(_answer_reply("pong"), fingerprint=same_a_other_order),
+        ]
+    )
+    stats, _ = await run_ping(client, _cfg(), count=3, interval=0)
+    assert [s.fingerprints for s in stats[0].samples] == [[_A], [_B], [same_a_other_order]]
+    assert stats[0].fingerprints() == [
+        {"fingerprint": _A, "turns": 2},
+        {"fingerprint": _B, "turns": 1},
+    ]
+
+
+async def test_ping_fingerprints_from_mock_server(mock_server):
+    # Through the real mock: agentic-basic is two turns on one backend — one
+    # distinct fingerprint, carried by both turns.
+    expected = {
+        "system_fingerprint": MockOpenAIServer.SYSTEM_FINGERPRINT,
+        "llm_provider-x-litellm-model-api-base": MockOpenAIServer.MODEL_API_BASE,
+    }
+    async with LLMClient(mock_server.base_url) as client:
+        stats, _ = await run_ping(client, _cfg(scenario="agentic-basic"), count=1, interval=0)
+    assert stats[0].samples[0].ok, stats[0].samples[0].error
+    assert stats[0].samples[0].fingerprints == [expected, expected]  # once per turn
+    assert stats[0].fingerprints() == [{"fingerprint": expected, "turns": 2}]
+
+
+async def test_ping_without_fingerprint_fields():
+    # A server that sends no fingerprint field: nothing to report, and the
+    # round is no less of a reply.
+    stats, _ = await run_ping(_ScriptedClient([_answer_reply("pong")]), _cfg(), count=1, interval=0)
+    assert stats[0].ok
+    assert stats[0].samples[0].fingerprints == []
+    assert stats[0].fingerprints() == []

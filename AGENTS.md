@@ -32,6 +32,12 @@ actually wired and the conventions to keep.
   header redaction (`rundir.redact_headers` remains a compatibility
   re-export). No manifest/report files are written — the JSON report is
   stdout-only.
+- `fingerprint.py` names the reply fields that identify the backend that
+  answered — the hardcoded set `RESPONSE_FIELDS` (top-level response
+  members) + `RESPONSE_HEADERS` (response headers, matched
+  case-insensitively) — and picks (`capture`), merges stream pieces
+  (`keep_first`), de-duplicates (`distinct`) and spells them
+  (`format_fields`).
 
 ## Config — one file
 
@@ -180,7 +186,7 @@ entirely on the command line.
   Both listings: no ping, no run dir, no `--model` (combining one with
   `--model` → exit 2, and so is passing both); run-only flags (`--scenario`,
   `--extra-body`, `--reasoning-effort`, `--count`, `--interval`, `--runs-dir`,
-  `--dump-traffic`) are ignored with a stderr warning. A failed request
+  `--dump-traffic`, `--fingerprint`) are ignored with a stderr warning. A failed request
   (timeout/connect/HTTP) prints the error and exits 1, like a lost ping.
   The mock server advertises `MockOpenAIServer.DEFAULT_MODELS`
   (`gpt-oss-120b`, `mistral-small-4-119b`) on `GET /v1/models`, serves
@@ -189,7 +195,11 @@ entirely on the command line.
   route), and serves all three dialects (`POST /v1/chat/completions`,
   Anthropic `POST /v1/messages`, OpenAI `POST /v1/responses`) — and a **bare
   `--scenario`** lists scenario names (see the scenario bullet above for its
-  contract).
+  contract). Fingerprint ground truth: chat replies carry
+  `MockOpenAIServer.SYSTEM_FINGERPRINT` as `system_fingerprint` (the plain
+  body and every streamed chunk) and every POST answer, on every dialect,
+  carries `llm_provider-x-litellm-model-api-base:
+  MockOpenAIServer.MODEL_API_BASE`.
 - Client never retries (httpx never retries by default, explicit in code
   because a retry would corrupt latency stats); errors surface as
   `RequestError` with a `status`. `--timeout` is a **total deadline per
@@ -252,11 +262,35 @@ entirely on the command line.
   to stderr. The report carries `provider`, `model`, `scenario`, `stats`
   (flat, not keyed by model — one model per run),
   `duration_s`, `timestamp` (run start, ISO-8601 UTC), `api` and
-  `base_url` — there is **no `command` field**. **Nothing is written to disk**: the
+  `base_url` — there is **no `command` field** — plus `fingerprints` only
+  with `--fingerprint` (see below). **Nothing is written to disk**: the
   report is stdout-only under `--format json`. The **table** summary is a labeled
   block — `--- ping statistics ---` header, then `provider:`, `model:`,
   `scenario:`, `target: <base_url>` lines, then the sent/received/loss
-  line and the e2e/ttft min/avg/max/mdev lines.
+  line, the e2e/ttft min/avg/max/mdev lines and, with `--fingerprint`, the
+  fingerprints lines.
+- **`--fingerprint`** reports the fields that name the backend that
+  answered (`fingerprint.py`; hardcoded set: response member
+  `system_fingerprint`, response header
+  `llm_provider-x-litellm-model-api-base`). Capture is unconditional and
+  dialect-agnostic: every dialect reads the fields from its reply's
+  top-level object plus the response headers into
+  `ChatResult.fingerprint` (headers keyed lowercase; a field the server
+  left out, sent as `null` or sent empty is left out). Plain bodies are
+  read directly; streams merge their pieces with first-value-wins
+  (`keep_first`): every chat chunk's top-level member, the Responses
+  terminal envelope, Anthropic's `message_start` message — and the
+  response headers, which travel on `StreamTrace.headers`. `_run_scenario`
+  keeps one entry **per turn** in `Sample.fingerprints` (every turn is
+  its own request, so a gateway may route the turns of one session to
+  different upstreams), and `PingStats.fingerprints()` tallies the
+  distinct fingerprints with a **turn** count, in first-seen order (the
+  answered turns of a lost round count too). The flag only shapes the
+  output: a live-line suffix `fingerprint: <fields>[ | <fields>]` (`none`
+  when a reply carried nothing), summary lines `fingerprints: N distinct
+  over M turns` plus one indented line per fingerprint with `(K turns)` —
+  or `fingerprints: none reported (…)` — and the JSON key `fingerprints`
+  (`[{"fingerprint": {...}, "turns": N}]`), absent without the flag.
 - **Ctrl-C on `--count inf`** arrives as `asyncio.CancelledError` on the
   main task under `asyncio.run` (its SIGINT handler cancels it) — *not* as
   `KeyboardInterrupt`, which is only re-raised if the CancelledError escapes.

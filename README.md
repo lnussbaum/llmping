@@ -191,6 +191,7 @@ llmping --provider prod --model gpt-oss-120b --scenario agentic-basic   # model 
 llmping --provider prod --model deepseek-v4-flash-0731 --scenario agentic  # read→write→compile→run pipeline (mocked)
 llmping --provider prod --model gpt-oss-120b --extra-body '{"reasoning_effort": "high"}'  # extra request body
 llmping --provider prod --model gpt-oss-120b --reasoning-effort high  # all three APIs; translated per dialect
+llmping --provider prod --model gpt-oss-120b --fingerprint  # show, per round, which backend answered
 llmping --provider prod --model gpt-oss-120b -H 'x-litellm-enable-message-redaction: true'  # per-run header (repeatable)
 llmping --provider prod --model gpt-oss-120b --pad 8000   # grow the prompt; server-counted input tokens are reported
 llmping --provider prod --model gpt-oss-120b --nonce --pad 8000   # + bust the KV cache: true cold prefill each round
@@ -220,14 +221,55 @@ server-reported cached token count shows up as `cached=`),
 overriding the provider's `headers:` by name),
 `--reasoning-effort LEVEL` (reasoning effort, translated to each protocol's
 native field),
+`--fingerprint` (report the fields that name the backend that answered each
+round — see below),
 `--format table|json` (JSON prints the report on stdout, status on stderr).
 
 The JSON report carries `provider`, `api` (canonical), `model`, `scenario`, `base_url`,
 `providers_path`, `duration_s`, `timestamp` (run start, ISO-8601 UTC) and
 `stats` — sent/replies/loss_pct, e2e/ttft min-avg-max-mdev, tokens,
 input_tokens, cached_tokens, chars, turns — flat, not keyed by model.
+With `--fingerprint` it also carries `fingerprints` (see below).
 The `--list-models --format json` payload carries `provider`, `api`,
 `base_url`, and `models`.
+
+**`--fingerprint`** reports the fields that name the backend that actually
+answered — useful when a gateway serves one model name from several
+upstreams. Two fields are reported (hardcoded for now): the response's
+`system_fingerprint` member (OpenAI's marker for the backend configuration
+the model ran with) and the `llm_provider-x-litellm-model-api-base` response
+header (LiteLLM names the upstream it called as `x-litellm-model-api-base`,
+and forwards an upstream's own headers under a `llm_provider-` prefix). A
+field the server did not send, or sent as `null`, is left out; a live line
+ending in `fingerprint: none` means no reply carried any of them.
+
+Every live line ends with the round's fingerprint — one per backend that
+answered a turn of the round — and the summary lists each distinct
+fingerprint with the number of turns that carried it:
+
+```
+reply from mistral: seq=1 ttft=27.6ms e2e=130.9ms turns=1 in=8 cached=0 tokens=1 chars=4 fingerprint: system_fingerprint=fp_mock llm_provider-x-litellm-model-api-base=http://mock.invalid/v1
+
+--- ping statistics ---
+provider: mock
+model: mistral
+scenario: pingpong
+target: http://127.0.0.1:8321/v1
+2 requests sent, 2 received, 0.0% loss
+input tokens: 16 total (all turns)
+e2e  min/avg/max/mdev = 130.9/163.4/195.8/32.4 ms
+ttft min/avg/max/mdev = 27.6/59.6/91.6/32.0 ms
+fingerprints: 1 distinct over 2 turns
+  system_fingerprint=fp_mock llm_provider-x-litellm-model-api-base=http://mock.invalid/v1 (2 turns)
+```
+
+Turns are counted, not rounds: each turn of a tool scenario is its own
+request, and a gateway may route the turns of one session to different
+upstreams — such a round shows both fingerprints, separated by `|`. Under
+`--format json`, `fingerprints` is a list of
+`{"fingerprint": {…fields…}, "turns": N}` entries in first-seen order. The
+key is present only with `--fingerprint`; an empty list means the flag was
+on but nothing was reported.
 
 `--list-models-info` lists the models with **all** the metadata the server
 provides, as JSON. It reads `GET {base_url}/models` and

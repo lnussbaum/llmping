@@ -3,9 +3,9 @@ error · 130 Ctrl-C on `--count inf`.
 
 Single command — no subcommand. Usage shape: `llmping [--provider
 NAME] --model MODEL [--scenario NAME] [--extra-body JSON]
-[--reasoning-effort LEVEL] [--pad N] [--nonce]` (exactly one model per
-run), or `--list-models` / `--list-models-info` for a pure provider query.
-Endpoints/auth come
+[--reasoning-effort LEVEL] [--pad N] [--nonce] [--fingerprint]` (exactly
+one model per run), or `--list-models` / `--list-models-info` for a pure
+provider query. Endpoints/auth come
 from providers.yaml (with LLMPING_BASE_URL*/LLMPING_TOKEN* env fallback) —
 never from CLI flags, so secrets stay out of shell history and `ps`. What
 to ping is given on the command line (no config.yaml). Nothing is
@@ -21,7 +21,7 @@ import math
 import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Any, Never, TypedDict
+from typing import Any, Never, NotRequired, TypedDict
 
 import typer
 from rich.console import Console
@@ -40,8 +40,9 @@ from llmping.config import (
     normalize_api,
     parse_headers,
 )
+from llmping.fingerprint import distinct, format_fields
 from llmping.headers import merge_headers
-from llmping.ping import ModelStats, PingStats, Sample, run_ping
+from llmping.ping import FingerprintCount, ModelStats, PingStats, Sample, run_ping
 from llmping.scenario import DEFAULT_SCENARIO, SCENARIOS, ScenarioError, load_scenario
 
 
@@ -57,6 +58,9 @@ class PingReport(TypedDict):
     scenario: str
     base_url: str
     stats: ModelStats
+    # Only with --fingerprint: the distinct fingerprints among the run's
+    # replies, each with the number of turns that carried it.
+    fingerprints: NotRequired[list[FingerprintCount]]
     duration_s: float
     timestamp: str
 
@@ -162,6 +166,7 @@ _SCENARIO_LISTING_IGNORES = (
     "--header",
     "-H",
     "--reasoning-effort",
+    "--fingerprint",
     "--hide-null",
 )
 
@@ -413,6 +418,11 @@ def _list_models_info(
     _exit(0)  # never returns
 
 
+def _turns(n: int) -> str:
+    """``1 turn`` / ``3 turns``, for the fingerprint summary."""
+    return f"{n} turn" + ("" if n == 1 else "s")
+
+
 def _traffic_dump(dump_traffic: bool, runs_dir: Path, run_dir: rundir.RunDir) -> rundir.TrafficDump:
     """--dump-traffic capture sink → run dir traffic-<seq>.jsonl."""
     if not dump_traffic:
@@ -514,6 +524,16 @@ def cli(
         "server's KV/prefix cache (true cold prefill each round)",
     ),
     # --- output ---------------------------------------------------------- #
+    fingerprint: bool = typer.Option(
+        False,
+        "--fingerprint",
+        help=(
+            "Report the fields that fingerprint the backend on each reply "
+            "(the response's system_fingerprint and the "
+            "llm_provider-x-litellm-model-api-base header) on the live line, "
+            "in the summary and in the JSON report"
+        ),
+    ),
     fmt: str = typer.Option("table", "-f", "--format", help="table | json"),
     dump_traffic: bool = typer.Option(
         False,
@@ -606,6 +626,7 @@ def cli(
                 ("--interval", "interval"),
                 ("--runs-dir", "runs_dir"),
                 ("--dump-traffic", "dump_traffic"),
+                ("--fingerprint", "fingerprint"),
             )
             if _explicit(ctx, name)
         ]
@@ -680,6 +701,15 @@ def cli(
         # Model names and server error text are outside our control — escape
         # them or a bracket-bearing name (e.g. "m[/]") crashes rich with
         # MarkupError instead of printing the line.
+        shown = ""
+        if fingerprint:
+            # One fingerprint per backend that answered a turn of the round.
+            # "none" says the server sent no fingerprint field — otherwise
+            # indistinguishable from the flag being off.
+            backends = distinct(sample.fingerprints)
+            shown = " fingerprint: " + (
+                escape(" | ".join(format_fields(fp) for fp in backends)) or "none"
+            )
         if sample.ok:
             ttft = f" ttft={sample.ttft_ms:.1f}ms" if sample.ttft_ms is not None else ""
             line = (
@@ -696,11 +726,11 @@ def cli(
                 line += f" tokens={sample.output_tokens}"
             if sample.chars is not None:
                 line += f" chars={sample.chars}"
-            console.print(line)
+            console.print(line + shown)
         else:
             console.print(
                 f"[red]no reply from {escape(sample.model)}: seq={sample.seq} "
-                f"({escape(sample.error or '')})[/]"
+                f"({escape(sample.error or '')}){shown}[/]"
             )
 
     client = _client(prov, timeout, dump.record, api=api, headers=cli_headers)
@@ -731,6 +761,7 @@ def cli(
 
     stats = run_stats[0]  # single-model run: exactly one PingStats
     st = stats.stats()
+    seen = stats.fingerprints() if fingerprint else None
     report: PingReport = {
         "providers_path": str(providers_path),
         "provider": prov.name,
@@ -742,6 +773,10 @@ def cli(
         "duration_s": round(time.time() - t0, 3),
         "timestamp": started,
     }
+    if seen is not None:
+        # Only with --fingerprint: the key is absent otherwise, so a
+        # consumer can tell "off" from "on, but nothing was reported".
+        report["fingerprints"] = seen
     console.print("\n" + "--- ping statistics ---")
     console.print(f"provider: {escape(provider)}")
     console.print(f"model: {escape(model_name)}")
@@ -766,6 +801,17 @@ def cli(
             f"/{ttft_stats['max']:.1f}/{ttft_stats['mdev']:.1f}"
         )
         console.print(f"ttft min/avg/max/mdev = {tms} ms")
+    if seen is not None:
+        if seen:
+            console.print(
+                f"fingerprints: {len(seen)} distinct over "
+                f"{_turns(sum(entry['turns'] for entry in seen))}"
+            )
+            for entry in seen:
+                fields = escape(format_fields(entry["fingerprint"]))
+                console.print(f"  {fields} ({_turns(entry['turns'])})")
+        else:
+            console.print("fingerprints: none reported (no reply carried a fingerprint field)")
     if not stats.ok:
         console.print(f"[red]{escape(model_name)}: loss detected → exit 1[/]")
 

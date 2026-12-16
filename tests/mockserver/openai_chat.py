@@ -127,6 +127,7 @@ async def _handle_openai_chat(send, srv: MockOpenAIServer, body: bytes) -> None:
             "id": "chatcmpl-mock",
             "object": "chat.completion",
             "model": model,
+            "system_fingerprint": srv.SYSTEM_FINGERPRINT,
             "choices": [{"index": 0, "message": message, "finish_reason": "stop"}],
             "usage": _usage(len(prompt), max(1, len(content) // 4), system_chars),
         }
@@ -135,7 +136,10 @@ async def _handle_openai_chat(send, srv: MockOpenAIServer, body: bytes) -> None:
             {
                 "type": "http.response.start",
                 "status": 200,
-                "headers": [(b"content-type", b"application/json")],
+                "headers": [
+                    (b"content-type", b"application/json"),
+                    (b"llm_provider-x-litellm-model-api-base", srv.MODEL_API_BASE.encode()),
+                ],
             }
         )
         await send({"type": "http.response.body", "body": bytes_})
@@ -153,7 +157,10 @@ async def _stream_chat(
     system_chars: int,
 ) -> None:
     """SSE stream with known ground-truth chunk timing."""
-    headers = [(b"content-type", b"text/event-stream")]
+    headers = [
+        (b"content-type", b"text/event-stream"),
+        (b"llm_provider-x-litellm-model-api-base", srv.MODEL_API_BASE.encode()),
+    ]
     await send({"type": "http.response.start", "status": 200, "headers": headers})
     model = data.get("model", "")
     max_tokens = int(data.get("max_tokens", 64) or 64)
@@ -161,6 +168,8 @@ async def _stream_chat(
     n_chunks = max(n_chunks, 1)
 
     async def emit(obj: dict[str, Any]) -> None:
+        # every chunk carries the fingerprint, as OpenAI's do
+        obj = {"system_fingerprint": srv.SYSTEM_FINGERPRINT, **obj}
         await send(
             {
                 "type": "http.response.body",

@@ -6,6 +6,7 @@ import json
 import time
 from typing import Any
 
+from llmping import fingerprint
 from llmping.models import ChatResult, RequestError, ToolCall, Usage, int_or_none
 from llmping.transport import HttpTransport
 
@@ -204,6 +205,7 @@ async def chat_plain(request: dict, transport: HttpTransport) -> ChatResult:
     )
     result = ChatResult(usage_source="none")
     result.e2e_ms = (time.perf_counter() - t0) * 1000
+    result.fingerprint = fingerprint.capture(resp.headers, data)
     _merge_usage(result, data.get("usage"))
     content = data.get("content")
     if content is not None and not isinstance(content, list):
@@ -256,6 +258,7 @@ async def chat_stream(request: dict, transport: HttpTransport) -> ChatResult:
             kind = event.get("type")
             if kind == "message_start":
                 message = event.get("message") or {}
+                fingerprint.keep_first(result.fingerprint, fingerprint.capture(None, message))
                 _merge_usage(result, message.get("usage"))
             elif kind == "content_block_start":
                 index = event.get("index", 0)
@@ -345,6 +348,7 @@ async def chat_stream(request: dict, transport: HttpTransport) -> ChatResult:
         raise RequestError("stream ended without message_stop")
 
     assert trace.end_t is not None
+    fingerprint.keep_first(result.fingerprint, fingerprint.capture(trace.headers, None))
     result.ttft_ms = (first_token_t - t0) * 1000 if first_token_t is not None else None
     result.e2e_ms = (trace.end_t - t0) * 1000
     return result

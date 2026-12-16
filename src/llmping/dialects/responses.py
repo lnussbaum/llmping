@@ -6,6 +6,7 @@ import json
 import time
 from typing import Any
 
+from llmping import fingerprint
 from llmping.models import ChatResult, RequestError, ToolCall, Usage, int_or_none
 from llmping.transport import HttpTransport
 
@@ -254,6 +255,7 @@ async def chat_plain(request: dict, transport: HttpTransport) -> ChatResult:
         raise RequestError(f"responses status not completed: {data.get('status')!r}")
     result = ChatResult(usage_source="none")
     result.e2e_ms = (time.perf_counter() - t0) * 1000
+    result.fingerprint = fingerprint.capture(resp.headers, data)
     _merge_responses_usage(result, data.get("usage"))
     try:
         _parse_responses_output(result, data.get("output"))
@@ -340,6 +342,8 @@ async def chat_stream(request: dict, transport: HttpTransport) -> ChatResult:
             ):
                 saw_done = True
                 response = event.get("response") or {}
+                # The terminal event carries the whole response object.
+                fingerprint.keep_first(result.fingerprint, fingerprint.capture(None, response))
                 _merge_responses_usage(result, response.get("usage"))
                 if response.get("status"):
                     result.finish_reason = response["status"]
@@ -432,6 +436,7 @@ async def chat_stream(request: dict, transport: HttpTransport) -> ChatResult:
         raise RequestError("stream ended without response.completed")
 
     assert trace.end_t is not None
+    fingerprint.keep_first(result.fingerprint, fingerprint.capture(trace.headers, None))
     result.ttft_ms = (first_token_t - t0) * 1000 if first_token_t is not None else None
     result.e2e_ms = (trace.end_t - t0) * 1000
     return result

@@ -67,6 +67,17 @@ class ProbeResult(TypedDict):
     cached_tokens: int | None
     chars: int | None
     turns: int | None
+    # The fingerprint of each turn that carried one, in turn order (see
+    # ChatResult.fingerprint); a backend that answered several turns of the
+    # session repeats its fingerprint.
+    fingerprints: list[dict[str, Any]]
+
+
+class FingerprintCount(TypedDict):
+    """One distinct fingerprint, and how many turns carried it."""
+
+    fingerprint: dict[str, Any]
+    turns: int
 
 
 class ModelStats(TypedDict):
@@ -97,6 +108,11 @@ class Sample:
     chars: int | None = None
     turns: int | None = None
     error: str | None = None
+    # The fingerprint of each of the round's turns that carried one, in
+    # turn order. Every turn is its own request, so a gateway may route the
+    # turns of one session to different upstreams: they are kept per turn,
+    # not merged — and the same backend on every turn repeats its fingerprint.
+    fingerprints: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
@@ -113,6 +129,22 @@ class PingStats:
 
     def ttfts(self) -> list[float]:
         return [s.ttft_ms for s in self.samples if s.ok and s.ttft_ms is not None]
+
+    def fingerprints(self) -> list[FingerprintCount]:
+        """The distinct fingerprints among the run's replies, in first-seen
+        order, each with the number of turns that carried it.
+
+        A fingerprint belongs to a reply, so turns are counted, not rounds.
+        The turns of a lost round count too: they did answer, and they name
+        the backends that did.
+        """
+        seen: dict[str, FingerprintCount] = {}
+        for sample in self.samples:
+            for found in sample.fingerprints:
+                key = json.dumps(found, sort_keys=True)
+                entry = seen.setdefault(key, {"fingerprint": found, "turns": 0})
+                entry["turns"] += 1
+        return list(seen.values())
 
     def stats(self) -> ModelStats:
         def sum_reported(values: Iterable[int | None]) -> int | None:
@@ -259,6 +291,7 @@ async def _run_scenario(client: LLMClient, entry: Target, scenario: Scenario) ->
     reasoning_required = False
     used: set[str] = set()
     turns = 0
+    fingerprints: list[dict[str, Any]] = []
 
     def _result(ok: bool, error: str | None) -> ProbeResult:
         return {
@@ -273,6 +306,7 @@ async def _run_scenario(client: LLMClient, entry: Target, scenario: Scenario) ->
             "cached_tokens": cached_tokens,
             "chars": chars,
             "turns": turns,
+            "fingerprints": fingerprints,
         }
 
     for turn in range(1, scenario.max_turns + 1):
@@ -296,6 +330,8 @@ async def _run_scenario(client: LLMClient, entry: Target, scenario: Scenario) ->
             return _result(False, f"turn {turn} failed: {e}")
 
         turns = turn
+        if r.fingerprint:
+            fingerprints.append(r.fingerprint)
         if ttft is None:
             ttft = r.ttft_ms
         # input_tokens: the server's count for THIS turn's prompt; summing
@@ -420,6 +456,7 @@ async def run_ping(
                         chars=probe.get("chars"),
                         error=probe.get("error"),
                         turns=probe.get("turns"),
+                        fingerprints=probe.get("fingerprints") or [],
                     )
                 except RequestError as e:
                     # Belt-and-suspenders: _run_scenario already wraps every

@@ -1288,3 +1288,265 @@ def test_extra_body_n_greater_than_one_exit2(tmp_path, mock_server):
     result = runner.invoke(app, [*_ping_args(pv, model="m"), "--extra-body", '{"n": 2}'])
     assert result.exit_code == 2
     assert "single-answer" in cli_output(result)
+
+
+# --- --fingerprint --------------------------------------------------------------
+
+_FP_FINGERPRINT = {
+    "system_fingerprint": MockOpenAIServer.SYSTEM_FINGERPRINT,
+    "llm_provider-x-litellm-model-api-base": MockOpenAIServer.MODEL_API_BASE,
+}
+# The same fingerprint as the live line and the summary spell it.
+_FP_LINE = (
+    f"system_fingerprint={MockOpenAIServer.SYSTEM_FINGERPRINT} "
+    f"llm_provider-x-litellm-model-api-base={MockOpenAIServer.MODEL_API_BASE}"
+)
+
+
+@pytest.fixture
+def wide_console(monkeypatch):
+    """Rich assumes 80 columns when stdout is not a terminal and soft-wraps
+    there — the fingerprint makes the live line longer than that."""
+    monkeypatch.setattr("llmping.cli.console.width", 400)
+
+
+def test_fingerprint_on_live_line_and_summary(tmp_path, mock_server, wide_console):
+    # --fingerprint names the backend on every live line, and the summary
+    # tallies the distinct ones, each with the turns it answered.
+    pv = _write_providers(tmp_path, mock_server.base_url)
+    result = runner.invoke(
+        app,
+        _ping_args(
+            pv,
+            model="mistral",
+            extra=["--fingerprint", "--scenario", "agentic-basic", "--count", "2"],
+        ),
+    )
+    assert result.exit_code == 0, result.output
+    out = result.output
+    assert out.count(f" fingerprint: {_FP_LINE}") == 2  # once per round, after the metrics
+    assert "fingerprints: 1 distinct over 4 turns" in out  # 2 rounds × 2 turns
+    assert f"  {_FP_LINE} (4 turns)" in out
+
+
+def test_fingerprint_off_by_default(tmp_path, mock_server):
+    # Without the flag nothing about fingerprints is printed or reported.
+    pv = _write_providers(tmp_path, mock_server.base_url)
+    result = runner.invoke(app, _ping_args(pv, model="mistral"))
+    assert result.exit_code == 0, result.output
+    assert "fingerprint" not in result.output
+    result = runner.invoke(app, _ping_args(pv, model="mistral", extra=["--format", "json"]))
+    assert result.exit_code == 0, result.output
+    assert "fingerprint" not in json.loads(result.stdout)
+
+
+def test_fingerprint_json_report(tmp_path, mock_server):
+    pv = _write_providers(tmp_path, mock_server.base_url)
+    result = runner.invoke(
+        app,
+        _ping_args(
+            pv, model="mistral", extra=["--fingerprint", "--format", "json", "--count", "2"]
+        ),
+    )
+    assert result.exit_code == 0, result.output
+    report = json.loads(result.stdout)
+    # one backend, two turns per round: counted per turn
+    assert report["fingerprints"] == [{"fingerprint": _FP_FINGERPRINT, "turns": 2}]
+    assert report["stats"]["turns"] == 2
+
+
+@pytest.mark.parametrize("api", ["claude", "resp"])
+def test_fingerprint_header_on_every_dialect(tmp_path, mock_server, wide_console, api):
+    # The LiteLLM-style header is on every dialect's answers; the
+    # `system_fingerprint` member is the chat dialect's.
+    pv = _write_providers(tmp_path, mock_server.base_url)
+    result = runner.invoke(
+        app, _ping_args(pv, model="mistral", extra=["--fingerprint", "--api", api])
+    )
+    assert result.exit_code == 0, result.output
+    header = f"llm_provider-x-litellm-model-api-base={MockOpenAIServer.MODEL_API_BASE}"
+    assert f"fingerprint: {header}" in result.output
+    assert "system_fingerprint" not in result.output
+
+
+def _fake_run_ping(samples_by_round):
+    """A run_ping stand-in that reports the given per-round fingerprints."""
+    from llmping.ping import PingStats, Sample
+
+    async def fake_run_ping(client, targets, **kwargs):
+        stats = [PingStats(model=targets[0].model)]
+        stats[0].samples = [
+            Sample(
+                model=targets[0].model,
+                seq=seq,
+                ttft_ms=1.0,
+                e2e_ms=2.0,
+                turns=len(fingerprints) or 1,
+                fingerprints=fingerprints,
+            )
+            for seq, fingerprints in enumerate(samples_by_round)
+        ]
+        return stats, False
+
+    return fake_run_ping
+
+
+def test_fingerprint_rerouted_session_shows_each_backend(
+    tmp_path, mock_server, monkeypatch, wide_console
+):
+    # A gateway may route the turns of one session to different upstreams:
+    # the round's live line then shows both backends, and the summary
+    # counts the turn each of them answered.
+    from llmping.client import LLMClient
+
+    backends = [
+        {
+            "system_fingerprint": "fp_a",
+            "llm_provider-x-litellm-model-api-base": "http://a.invalid/v1",
+        },
+        {
+            "system_fingerprint": "fp_b",
+            "llm_provider-x-litellm-model-api-base": "http://b.invalid/v1",
+        },
+    ]
+    real_chat = LLMClient.chat
+    answered = 0
+
+    async def rerouted_chat(self, *args, **kwargs):
+        nonlocal answered
+        res = await real_chat(self, *args, **kwargs)
+        res.fingerprint = backends[answered % 2]  # a different backend per turn
+        answered += 1
+        return res
+
+    monkeypatch.setattr(LLMClient, "chat", rerouted_chat)
+    pv = _write_providers(tmp_path, mock_server.base_url)
+    args = _ping_args(pv, model="mistral", extra=["--fingerprint", "--scenario", "agentic-basic"])
+    result = runner.invoke(app, args)
+    assert result.exit_code == 0, result.output
+    line_a = "system_fingerprint=fp_a llm_provider-x-litellm-model-api-base=http://a.invalid/v1"
+    line_b = "system_fingerprint=fp_b llm_provider-x-litellm-model-api-base=http://b.invalid/v1"
+    assert f"fingerprint: {line_a} | {line_b}" in result.output
+    assert "fingerprints: 2 distinct over 2 turns" in result.output
+    assert f"  {line_a} (1 turn)" in result.output
+    assert f"  {line_b} (1 turn)" in result.output
+
+    result = runner.invoke(app, [*args, "--format", "json"])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["fingerprints"] == [
+        {"fingerprint": backends[0], "turns": 1},
+        {"fingerprint": backends[1], "turns": 1},
+    ]
+
+
+def test_fingerprint_tally_across_rounds(tmp_path, mock_server, monkeypatch, wide_console):
+    # Rounds answered by A, then A and B within one round, then B: the
+    # summary lists each fingerprint with the turns that carried it, in
+    # first-seen order — the same data the JSON report carries.
+    a = {
+        "system_fingerprint": "fp_a",
+        "llm_provider-x-litellm-model-api-base": "http://a.invalid/v1",
+    }
+    b = {
+        "system_fingerprint": "fp_b",
+        "llm_provider-x-litellm-model-api-base": "http://b.invalid/v1",
+    }
+    monkeypatch.setattr("llmping.cli.run_ping", _fake_run_ping([[a, a], [a, b], [b, b]]))
+    pv = _write_providers(tmp_path, mock_server.base_url)
+    args = _ping_args(pv, model="mistral", extra=["--fingerprint"])
+    result = runner.invoke(app, args)
+    assert result.exit_code == 0, result.output
+    out = result.output
+    line_a = "system_fingerprint=fp_a llm_provider-x-litellm-model-api-base=http://a.invalid/v1"
+    line_b = "system_fingerprint=fp_b llm_provider-x-litellm-model-api-base=http://b.invalid/v1"
+    assert "fingerprints: 2 distinct over 6 turns" in out
+    assert f"  {line_a} (3 turns)" in out
+    assert f"  {line_b} (3 turns)" in out
+    assert out.index(line_a) < out.index(line_b)  # first-seen order
+
+    result = runner.invoke(app, [*args, "--format", "json"])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["fingerprints"] == [
+        {"fingerprint": a, "turns": 3},
+        {"fingerprint": b, "turns": 3},
+    ]
+
+
+def test_fingerprint_none_reported(tmp_path, mock_server, monkeypatch, wide_console):
+    # The flag is on but no reply carried a fingerprint field: the live
+    # line and the summary say so, and the report carries an empty list —
+    # as opposed to no `fingerprints` key at all when the flag is off.
+    monkeypatch.setattr("llmping.fingerprint.capture", lambda headers, body: {})
+    pv = _write_providers(tmp_path, mock_server.base_url)
+    result = runner.invoke(app, _ping_args(pv, model="mistral", extra=["--fingerprint"]))
+    assert result.exit_code == 0, result.output
+    assert "reply from mistral" in result.output
+    assert "chars=4 fingerprint: none" in result.output
+    assert "fingerprints: none reported" in result.output
+    result = runner.invoke(
+        app, _ping_args(pv, model="mistral", extra=["--fingerprint", "--format", "json"])
+    )
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["fingerprints"] == []
+
+
+def test_fingerprint_values_print_literally(tmp_path, mock_server, monkeypatch):
+    # Fingerprint values come from the server: one that looks like rich
+    # markup must print as text, not raise MarkupError.
+    monkeypatch.setattr(
+        "llmping.fingerprint.capture", lambda headers, body: {"system_fingerprint": "fp_[b]x[/]"}
+    )
+    pv = _write_providers(tmp_path, mock_server.base_url)
+    result = runner.invoke(app, _ping_args(pv, model="mistral", extra=["--fingerprint"]))
+    assert result.exit_code == 0, result.output
+    assert result.output.count("fp_[b]x[/]") == 2  # live line and summary
+    assert "MarkupError" not in result.output
+
+
+def test_fingerprint_on_a_lost_round(tmp_path, mock_server, monkeypatch, wide_console):
+    # A round lost on a later turn still names, on its red line, the
+    # backends that answered the earlier turns.
+    from llmping.client import LLMClient, RequestError
+
+    real_chat = LLMClient.chat
+    answered = 0
+
+    async def flaky_chat(self, *args, **kwargs):
+        nonlocal answered
+        answered += 1
+        if answered == 2:  # the tool turn answered; the answer turn fails
+            raise RequestError("HTTP 503: model is loading", status=503)
+        return await real_chat(self, *args, **kwargs)
+
+    monkeypatch.setattr(LLMClient, "chat", flaky_chat)
+    pv = _write_providers(tmp_path, mock_server.base_url)
+    result = runner.invoke(
+        app, _ping_args(pv, model="mistral", extra=["--fingerprint", "--scenario", "agentic-basic"])
+    )
+    assert result.exit_code == 1
+    out = result.output
+    assert (
+        "no reply from mistral: seq=0 (turn 2 failed: HTTP 503: model is loading) "
+        f"fingerprint: {_FP_LINE}"
+    ) in out
+    assert "1 requests sent, 0 received, 100.0% loss" in out
+    assert "fingerprints: 1 distinct over 1 turn" in out
+    assert f"  {_FP_LINE} (1 turn)" in out
+
+
+def test_fingerprint_ignored_by_the_model_less_queries(tmp_path, mock_server):
+    # --list-models and the bare --scenario listing ping nothing, so the
+    # flag has nothing to report: ignored, and said so.
+    pv = _write_providers(tmp_path, mock_server.base_url)
+    result = runner.invoke(
+        app, ["--providers", str(pv), "--provider", "mock", "--list-models", "--fingerprint"]
+    )
+    assert result.exit_code == 0, result.output
+    assert "ignoring --fingerprint" in cli_output(result)
+    assert "gpt-oss-120b" in result.output
+    assert "fingerprint:" not in result.output
+
+    result = runner.invoke(app, ["--scenario", "--fingerprint"])
+    assert result.exit_code == 0
+    assert "[WARN]" in cli_output(result) and "--fingerprint" in cli_output(result)
+    assert "pingpong" in result.output

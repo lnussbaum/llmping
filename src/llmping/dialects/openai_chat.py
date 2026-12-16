@@ -5,6 +5,7 @@ from __future__ import annotations
 import time
 from typing import Any
 
+from llmping import fingerprint
 from llmping.models import ChatResult, RequestError, ToolCall, Usage, int_or_none
 from llmping.transport import HttpTransport
 
@@ -122,6 +123,7 @@ async def chat_plain(payload: dict, transport: HttpTransport) -> ChatResult:
     # None — but e2e is the whole request latency (the path is
     # reachable from ping via `--extra-body '{"stream": false}'`).
     result.e2e_ms = (time.perf_counter() - t0) * 1000
+    result.fingerprint = fingerprint.capture(resp.headers, data)
     choices = data.get("choices")
     if not isinstance(choices, list) or not choices:
         raise RequestError("invalid chat response: choices must be a non-empty list")
@@ -198,6 +200,8 @@ async def chat_stream(payload: dict, transport: HttpTransport) -> ChatResult:
                 continue
             if transport._dump is not None:
                 frames.append(chunk)
+            # The fingerprint is a top-level member of every chunk.
+            fingerprint.keep_first(result.fingerprint, fingerprint.capture(None, chunk))
 
             usage = _parse_usage(chunk.get("usage"))
             if usage:
@@ -290,6 +294,7 @@ async def chat_stream(payload: dict, transport: HttpTransport) -> ChatResult:
 
     assert trace.end_t is not None
     result.thinking_chunks = _thinking_replay(thinking)
+    fingerprint.keep_first(result.fingerprint, fingerprint.capture(trace.headers, None))
     result.ttft_ms = (first_token_t - t0) * 1000 if first_token_t is not None else None
     result.e2e_ms = (trace.end_t - t0) * 1000
     result.tool_calls = [
